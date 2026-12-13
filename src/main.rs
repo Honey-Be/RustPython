@@ -2,9 +2,17 @@ use rustpython::InterpreterBuilder;
 #[cfg(feature = "stdlib")]
 use rustpython::InterpreterBuilderExt;
 
-#[cfg(feature = "mimalloc")]
+#[cfg(all(feature = "mimalloc", feature = "fipbeam"))]
+compile_error!("the `fipbeam` feature links its own mimalloc; build with --no-default-features");
+
+#[cfg(all(feature = "mimalloc", not(feature = "fipbeam")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// experimental: allocations go to the current green process's heap (see `_greenproc`)
+#[cfg(feature = "fipbeam")]
+#[global_allocator]
+static GLOBAL: rustpython_fipbeam::ForkMi = rustpython_fipbeam::ForkMi;
 
 pub fn main() -> std::process::ExitCode {
     let config = InterpreterBuilder::new();

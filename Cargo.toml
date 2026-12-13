@@ -33,6 +33,9 @@ ssl-openssl = ["ssl", "rustpython-stdlib/ssl-openssl"]
 ssl-openssl-vendor = ["ssl-openssl", "rustpython-stdlib/ssl-openssl-vendor"]
 tkinter = ["rustpython-stdlib/tkinter"]
 ucd_3_2_0 = ["rustpython-stdlib?/ucd_3_2_0"]
+# experimental: link the Honey-Be/mimalloc fork (FIPBEAM_MIMALLOC_LIB) as the global allocator for _greenproc.
+# Build without the default `mimalloc` feature.
+fipbeam = ["dep:rustpython-fipbeam", "rustpython-fipbeam/fork", "rustpython-stdlib/fipbeam", "threading"]
 
 [build-dependencies]
 winresource = "0.1"
@@ -42,6 +45,7 @@ rustpython-capi = { workspace = true, optional = true }
 rustpython-pylib = { workspace = true, optional = true }
 rustpython-stdlib = { workspace = true, optional = true, default-features = false, features = ["compiler"] }
 rustpython-vm = { workspace = true, features = ["compiler", "gc"] }
+rustpython-fipbeam = { workspace = true, optional = true }
 
 log = { workspace = true }
 flame = { workspace = true, optional = true }
@@ -198,6 +202,7 @@ rustpython-pylib = { path = "crates/pylib", version = "0.6.1" }
 rustpython-stdlib = { path = "crates/stdlib", default-features = false, version = "0.6.1" }
 rustpython-sre_engine = { path = "crates/sre_engine", version = "0.6.1" }
 rustpython-unicode = { path = "crates/unicode", default-features = false, version = "0.6.1" }
+rustpython-fipbeam = { path = "crates/fipbeam", version = "0.6.1" }
 rustpython-wtf8 = { path = "crates/wtf8", version = "0.6.1" }
 rustpython-doc = { path = "crates/doc", version = "0.6.1" }
 

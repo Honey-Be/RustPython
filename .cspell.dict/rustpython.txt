@@ -2,7 +2,9 @@ atfork
 cfgs
 csascii
 csisolatin
+fipbeam
 genshi
+libmimalloc
 mimalloc
 miri
 py

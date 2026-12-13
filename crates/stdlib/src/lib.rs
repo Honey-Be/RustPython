@@ -55,6 +55,8 @@ mod math;
 mod mmap;
 
 mod _datetime;
+#[cfg(feature = "threading")]
+mod _greenproc;
 mod _heapq;
 mod _queue;
 mod _zoneinfo;
@@ -253,6 +255,8 @@ pub fn stdlib_module_defs(ctx: &Context) -> Vec<&'static builtins::PyModuleDef> 
         _zoneinfo::module_def(ctx),
         _heapq::module_def(ctx),
         _queue::module_def(ctx),
+        #[cfg(feature = "threading")]
+        _greenproc::module_def(ctx),
         random::module_def(ctx),
         #[cfg(all(feature = "host_env", unix, not(target_os = "redox")))]
         resource::module_def(ctx),

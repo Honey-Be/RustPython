@@ -3759,6 +3759,7 @@ dependencies = [
  "rustls-graviola",
  "rustpython-capi",
  "rustpython-compiler",
+ "rustpython-fipbeam",
  "rustpython-pylib",
  "rustpython-ruff_python_parser",
  "rustpython-stdlib",
@@ -3902,6 +3903,10 @@ version = "0.6.1"
 dependencies = [
  "xz",
 ]
+
+[[package]]
+name = "rustpython-fipbeam"
+version = "0.6.1"
 
 [[package]]
 name = "rustpython-host_env"
@@ -4114,6 +4119,7 @@ dependencies = [
  "rustls-pemfile",
  "rustpython-common",
  "rustpython-derive",
+ "rustpython-fipbeam",
  "rustpython-host_env",
  "rustpython-pylib",
  "rustpython-ruff_python_ast",

@@ -1,0 +1,19 @@
+[package]
+name = "rustpython-fipbeam"
+description = "Experimental: per-process heaps and batched cross-thread frees on the Honey-Be/mimalloc fork (fip-beam branches)."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+build = "build.rs"
+publish = false
+
+[features]
+# Link the mimalloc fork statically (FIPBEAM_MIMALLOC_LIB = directory holding libmimalloc.a built from
+# Honey-Be/mimalloc branch fip-beam/runtime). Without it every function is a no-op and `ForkMi` is unavailable.
+fork = []
+
+[lints]
+workspace = true

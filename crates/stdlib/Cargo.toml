@@ -25,6 +25,8 @@ ssl-openssl = ["ssl", "host_env", "openssl", "openssl-sys", "foreign-types-share
 ssl-openssl-vendor = ["ssl-openssl", "openssl/vendored"]
 tkinter = ["dep:tk-sys", "dep:tcl-sys", "dep:widestring"]
 flame-it = ["flame"]
+# experimental: green processes on the Honey-Be/mimalloc fork (per-process heaps, batched cross-thread frees)
+fipbeam = ["rustpython-fipbeam/fork"]
 
 __ssl-rustls = ["ssl", "rustpython-host_env/ssl", "rustpython-host_env/rustls", "rustpython-host_env/native-certs", "rustls", "rustls-pemfile", "x509-parser", "pem-rfc7468", "webpki-roots"]
 
@@ -35,6 +37,7 @@ rustpython-vm = { workspace = true, default-features = false, features = ["compi
 rustpython-common = { workspace = true, features = ["binascii", "bz2", "cjk-codecs", "hashlib", "inet", "json", "lzma", "zlib"] }
 rustpython-host_env = { workspace = true }
 rustpython-unicode = { workspace = true }
+rustpython-fipbeam = { workspace = true }
 
 ruff_python_parser = { workspace = true }
 ruff_python_ast = { workspace = true }
