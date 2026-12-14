@@ -4130,6 +4130,7 @@ fn optimize_code_unit(
     optimize_cfg(metadata, blocks, metadata.firstlineno)?;
     blocks.remove_unused_consts(&mut metadata.consts)?;
     add_checks_for_loads_of_uninitialized_variables(blocks, nlocals, nparams)?;
+    clear_locals_at_last_use(metadata, blocks, nlocals);
     // Superinstructions are inserted in _PyCfg_OptimizeCodeUnit, before
     // later jump normalization / block reordering can create adjacencies
     // that never exist at this stage in flowgraph.c.
@@ -6949,6 +6950,182 @@ fn add_checks_for_loads_of_uninitialized_variables(
         scan_block_for_locals(blocks, block_idx, &mut worklist);
     }
     Ok(())
+}
+
+/// Experimental (fip-beam research), off unless `RUSTPYTHON_LAST_USE=1` at compile time:
+/// a local variable's last use clears it, as precise reference counting drops a reference at its last use.
+///
+/// A `LOAD_FAST x` after which `x` is dead (no later read on any path, the exception handlers of
+/// the instructions in between included) becomes `LOAD_FAST_AND_CLEAR x`: the value moves from the
+/// local to the stack, so the frame no longer holds a reference to it. Only `LOAD_FAST` (a local
+/// known to be bound here) is rewritten; `LOAD_FAST_AND_CLEAR` would push NULL for an unbound one.
+/// Code that can look at its own frame's locals (`locals()`, `vars()`, `eval`, `exec`, `dir()`,
+/// zero-argument `super()`, frame access) is left alone. Dead locals no longer show in tracebacks
+/// and debuggers, as with an optimizing compiler.
+fn clear_locals_at_last_use(metadata: &CodeUnitMetadata, blocks: &mut Blocks, nlocals: usize) {
+    #[cfg(feature = "std")]
+    let enabled = std::env::var_os("RUSTPYTHON_LAST_USE").is_some_and(|v| v == "1");
+    #[cfg(not(feature = "std"))]
+    let enabled = false;
+    const INTROSPECTION: [&str; 10] = [
+        "locals",
+        "vars",
+        "eval",
+        "exec",
+        "dir",
+        "super",
+        "breakpoint",
+        "_getframe",
+        "currentframe",
+        "f_locals",
+    ];
+    if !enabled || nlocals == 0 || INTROSPECTION.iter().any(|n| metadata.names.contains(*n)) {
+        return;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Effect {
+        Use(usize),
+        Def(usize),
+        UseDef(usize),
+        Use2(usize, usize),
+        Def2(usize, usize),
+        DefUse(usize, usize),
+        None,
+    }
+    fn effect(info: &InstructionInfo) -> Effect {
+        let a = u32::from(info.arg) as usize;
+        let (hi, lo) = (a >> 4, a & 15);
+        match info.instr {
+            AnyInstruction::Real(
+                Instruction::LoadFast { .. }
+                | Instruction::LoadFastCheck { .. }
+                | Instruction::LoadFastBorrow { .. },
+            ) => Effect::Use(a),
+            AnyInstruction::Real(
+                Instruction::LoadFastAndClear { .. } | Instruction::DeleteFast { .. },
+            ) => Effect::UseDef(a),
+            AnyInstruction::Real(Instruction::StoreFast { .. })
+            | AnyInstruction::Pseudo(PseudoInstruction::StoreFastMaybeNull { .. }) => {
+                Effect::Def(a)
+            }
+            AnyInstruction::Real(
+                Instruction::LoadFastLoadFast { .. }
+                | Instruction::LoadFastBorrowLoadFastBorrow { .. },
+            ) => Effect::Use2(hi, lo),
+            AnyInstruction::Real(Instruction::StoreFastStoreFast { .. }) => Effect::Def2(hi, lo),
+            AnyInstruction::Real(Instruction::StoreFastLoadFast { .. }) => Effect::DefUse(hi, lo),
+            _ => Effect::None,
+        }
+    }
+
+    let words = nlocals.div_ceil(64);
+    let set = |b: &mut [u64], i: usize| {
+        if i < nlocals {
+            b[i / 64] |= 1 << (i % 64);
+        }
+    };
+    let clear = |b: &mut [u64], i: usize| {
+        if i < nlocals {
+            b[i / 64] &= !(1 << (i % 64));
+        }
+    };
+    let has = |b: &[u64], i: usize| i >= nlocals || b[i / 64] & (1 << (i % 64)) != 0;
+    let union = |dst: &mut [u64], src: &[u64]| {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d |= *s;
+        }
+    };
+    // live before one instruction, given the live set after it and its handler's live-in
+    let step = |live: &mut Vec<u64>, info: &InstructionInfo, handler: Option<&[u64]>| {
+        if let Some(h) = handler {
+            union(live, h);
+        }
+        match effect(info) {
+            Effect::Use(x) => set(live, x),
+            Effect::Def(x) => clear(live, x),
+            Effect::UseDef(x) => set(live, x),
+            Effect::Use2(x, y) => {
+                set(live, x);
+                set(live, y);
+            }
+            Effect::Def2(x, y) => {
+                clear(live, x);
+                clear(live, y);
+            }
+            Effect::DefUse(x, y) => {
+                clear(live, x);
+                set(live, y);
+            }
+            Effect::None => {}
+        }
+        if let Some(h) = handler {
+            union(live, h); // an exception raised by this instruction reaches the handler
+        }
+    };
+
+    let mut order = Vec::new();
+    let mut cursor = Some(BlockIdx::MIN);
+    while let Some(b) = cursor {
+        order.push(b);
+        cursor = blocks[b].next;
+    }
+    let nblocks = order.iter().map(|b| b.idx()).max().map_or(0, |m| m + 1);
+    let mut live_in = vec![vec![0u64; words]; nblocks];
+    let live_out = |blocks: &Blocks, live_in: &[Vec<u64>], b: BlockIdx| -> Vec<u64> {
+        let mut out = vec![0u64; words];
+        if let Some(next) = blocks[b].next
+            && blocks[b].bb_has_fallthrough()
+        {
+            union(&mut out, &live_in[next.idx()]);
+        }
+        if let Some(last) = blocks[b].basicblock_last_instr()
+            && last.is_jump()
+            && let Some(t) = last.target
+        {
+            union(&mut out, &live_in[t.idx()]);
+        }
+        out
+    };
+    loop {
+        let mut changed = false;
+        for &b in order.iter().rev() {
+            let mut live = live_out(blocks, &live_in, b);
+            for info in blocks[b].used_instructions().iter().rev() {
+                let h = info
+                    .except_handler
+                    .map(|e| live_in[e.handler_block.idx()].clone());
+                step(&mut live, info, h.as_deref());
+            }
+            if live != live_in[b.idx()] {
+                live_in[b.idx()] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for &b in &order {
+        let mut live = live_out(blocks, &live_in, b);
+        for i in (0..blocks[b].instruction_used).rev() {
+            let info = blocks[b].instructions[i];
+            let h = info
+                .except_handler
+                .map(|e| live_in[e.handler_block.idx()].clone());
+            if let AnyInstruction::Real(Instruction::LoadFast { .. }) = info.instr {
+                let x = u32::from(info.arg) as usize;
+                let mut after = live.clone();
+                if let Some(h) = &h {
+                    union(&mut after, h);
+                }
+                if !has(&after, x) {
+                    blocks[b].instructions[i].instr = Opcode::LoadFastAndClear.into();
+                }
+            }
+            step(&mut live, &info, h.as_deref());
+        }
+    }
 }
 
 /// Follow chain of empty blocks to find first non-empty block.

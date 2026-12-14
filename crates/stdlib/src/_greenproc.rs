@@ -9,6 +9,7 @@
 //   v   = yield await_(p)         -- wait for promise p (a rejection is raised here)
 //   yield resolve(p, v) / yield reject(p, exc)
 //   yield reply(p, v)             -- resolve and give p up (its local names are unbound)
+//   yield become(f, *args)        -- tail call: the process continues as f(*args) in constant space
 // Returning ends the process. run(main, *args) starts main as process 0 on `workers` OS threads and
 // returns (main's return value, stats) when main returns (or when no process can run any more).
 //
@@ -62,6 +63,7 @@ mod _greenproc {
     const REJECT: u8 = 6;
     const ASYNC: u8 = 7;
     const REPLY: u8 = 8;
+    const BECOME: u8 = 9;
     const UNBOUND: usize = usize::MAX;
     const SPIN: u32 = 2048;
 
@@ -114,6 +116,16 @@ mod _greenproc {
     #[pyfunction]
     fn reply(p: PyRef<PyPromise>, v: PyObjectRef, vm: &VirtualMachine) -> PyTupleRef {
         cmd(vm, REPLY, vec![p.into(), v])
+    }
+
+    /// Command: tail call (`yield become(func, *args)`): the process continues as `func(*args)` and its
+    /// current generator (with every generator it delegates to) is dropped, as in an Erlang
+    /// `loop(State)` tail call. The arguments stay in the process (no isolation check). A promise that the process
+    /// settles on exit (`async_`) is settled by the new generator's return value.
+    #[pyfunction(name = "become")]
+    fn become_(func: PyObjectRef, args: PosArgs, vm: &VirtualMachine) -> PyTupleRef {
+        let args = vm.ctx.new_tuple(args.into_vec());
+        cmd(vm, BECOME, vec![func, args.into()])
     }
 
     /// Command: reject promise `p` with exception `exc` (`yield reject(p, exc)`).
@@ -251,6 +263,7 @@ mod _greenproc {
         slices: AtomicU64,
         heaps: AtomicU64,
         awaits: AtomicU64,
+        becomes: AtomicU64,
         settled: AtomicU64,
         batched: AtomicU64,
         pushes: AtomicU64,
@@ -267,6 +280,8 @@ mod _greenproc {
         heaps: bool,
         /// give the heap back (and become unbound) whenever the process waits for a message
         release_on_wait: bool,
+        /// unbind the sender's locals that name a moved message (`unbind=True`)
+        unbind: bool,
         batch: bool,
         done: AtomicBool,
         deadlock: AtomicBool,
@@ -461,7 +476,7 @@ mod _greenproc {
                     Ok(msg)
                 }
                 SendMode::Move | SendMode::Auto => {
-                    let frames = frames(r#gen, vm);
+                    let frames = self.frames(r#gen, vm);
                     let mut lr = LocalRefs::new(&frames);
                     if is_isolated(&msg, 1, 0, &mut lr) {
                         // the sender gives up its local names for the parts that move
@@ -477,6 +492,20 @@ mod _greenproc {
                         self.deep_copy(msg, vm)
                     }
                 }
+            }
+        }
+
+        /// The sending process's frames whose locals may name message parts (none with `unbind=False`:
+        /// then every local reference counts against moving, as in plain reference counting).
+        fn frames(
+            &self,
+            r#gen: Option<&PyRef<PyGenerator>>,
+            vm: &VirtualMachine,
+        ) -> Vec<FrameObjectRef> {
+            if self.unbind {
+                frames(r#gen, vm)
+            } else {
+                Vec::new()
             }
         }
 
@@ -539,7 +568,7 @@ mod _greenproc {
             }
             if self.mode != SendMode::Copy {
                 // the last reference to the promise: take the value and consume the promise
-                let frames = frames(r#gen, vm);
+                let frames = self.frames(r#gen, vm);
                 let locals = frame_locals(&frames, pr.as_object());
                 if pr.as_object().strong_count() == 1 + locals {
                     c.state = TAKEN;
@@ -763,6 +792,24 @@ mod _greenproc {
                         body.pending = Some((to, msg));
                     }
                 }
+                BECOME => {
+                    let func = item(1)?;
+                    let args = item(2)?
+                        .downcast::<PyTuple>()
+                        .map_err(|_| vm.new_type_error("bad become"))?
+                        .as_slice()
+                        .to_vec();
+                    drop(t);
+                    // the arguments stay in this process: nothing to isolate or copy
+                    let g = func
+                        .call(FuncArgs::from(args), vm)?
+                        .downcast::<PyGenerator>()
+                        .map_err(|_| vm.new_type_error("become needs a generator function"))?;
+                    let old = body.r#gen.replace(g);
+                    body.resume = None;
+                    self.stats.becomes.fetch_add(1, Relaxed);
+                    drop(old); // the old frames go away (a `finally` in them runs, as on close())
+                }
                 SPAWN | ASYNC => {
                     let func = item(1)?;
                     // only the arguments themselves may hold references (not the args tuple)
@@ -795,7 +842,7 @@ mod _greenproc {
                     let v = item(2)?;
                     drop(t);
                     if tag == REPLY {
-                        let frames = frames(body.r#gen.as_ref(), vm);
+                        let frames = self.frames(body.r#gen.as_ref(), vm);
                         let n = frame_locals(&frames, pr.as_object());
                         unbind_locals(&frames, pr.as_object());
                         self.stats.unbound.fetch_add(n as u64, Relaxed);
@@ -1129,8 +1176,8 @@ mod _greenproc {
         false
     }
 
-    /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True)
-    /// -> (result, stats)
+    /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True,
+    ///     heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>) -> (result, stats)
     #[pyfunction]
     fn run(mut fa: FuncArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let kw_usize = |fa: &mut FuncArgs, k: &str, d: usize| -> PyResult<usize> {
@@ -1144,6 +1191,13 @@ mod _greenproc {
         let budget = kw_usize(&mut fa, "budget", 2000)?;
         let heaps = kw_bool(&mut fa, "heaps")?;
         let batch = kw_bool(&mut fa, "batch")?;
+        // Unbinding the sender's locals at run time and clearing them at their last use at compile
+        // time (RUSTPYTHON_LAST_USE=1) are alternatives: code compiled with the latter may assume
+        // that a local it reads is still bound, so unbinding is off by default there.
+        let unbind = match fa.take_keyword("unbind") {
+            Some(v) => v.try_to_bool(vm)?,
+            None => rustpython_host_env::os::var_os("RUSTPYTHON_LAST_USE").is_none_or(|v| v != "1"),
+        };
         let heap_policy: Option<String> = fa
             .take_keyword("heap_policy")
             .map(|v| v.try_to_value(vm))
@@ -1202,6 +1256,7 @@ mod _greenproc {
             mode,
             heaps: heaps && fb::ENABLED,
             release_on_wait,
+            unbind,
             batch: batch && fb::ENABLED,
             done: AtomicBool::new(false),
             deadlock: AtomicBool::new(false),
@@ -1264,6 +1319,7 @@ mod _greenproc {
             ("slices", s.slices.load(Relaxed)),
             ("heaps", s.heaps.load(Relaxed)),
             ("awaits", s.awaits.load(Relaxed)),
+            ("becomes", s.becomes.load(Relaxed)),
             ("settled", s.settled.load(Relaxed)),
             ("batched_frees", s.batched.load(Relaxed)),
             ("batch_pushes", s.pushes.load(Relaxed)),
