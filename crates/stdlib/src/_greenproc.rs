@@ -5,9 +5,16 @@
 //   yield send(pid, msg)          -- send; suspends the sender while the mailbox is full (backpressure)
 //   pid = yield spawn(f, *args)   -- start f(*args) (a generator function) as a new process
 //   me  = yield self_()           -- own pid
+//   p   = yield async_(f, *args)  -- start f(*args) as a process; p (a Promise) settles with its result
+//   v   = yield await_(p)         -- wait for promise p (a rejection is raised here)
+//   yield resolve(p, v) / yield reject(p, exc)
+//   yield reply(p, v)             -- resolve and give p up (its local names are unbound)
 // Returning ends the process. run(main, *args) starts main as process 0 on `workers` OS threads and
 // returns (main's return value, stats) when main returns (or when no process can run any more).
 //
+// Spawn arguments and promise values follow the message rules below. Awaiting a promise copies its
+// value unless the awaiter holds the last reference to the promise, which then gives its value up
+// (a destructive read, as in functional-but-in-place updates); a JS promise instead hands every awaiter the same object.
 // Messages are isolated: `send_mode="auto"` moves a message whose mutable containers are referenced
 // only from inside the message (reference count 1, checked at send) and deep-copies it otherwise;
 // "copy" always deep-copies (BEAM), "move" raises on a shared message, "share" passes the reference.
@@ -32,19 +39,29 @@ mod _greenproc {
     use std::time::Instant;
 
     use crate::vm::{
-        AsObject, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
+        AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
         builtins::{
-            PyBaseExceptionRef, PyBytes, PyComplex, PyDict, PyFloat, PyFrozenSet, PyGenerator,
-            PyInt, PyList, PyNone, PyStr, PyTuple, PyTupleRef,
+            PyBaseException, PyBaseExceptionRef, PyBoundMethod, PyBytes, PyComplex, PyDict,
+            PyFloat, PyFrozenSet, PyFunction, PyGenerator, PyInt, PyList, PyNone, PyStr, PyTuple,
+            PyTupleRef, PyType,
         },
+        common::lock::PyMutex,
+        frame::FrameObjectRef,
         function::{FuncArgs, PosArgs},
+        object::{Traverse, TraverseFn},
         protocol::PyIterReturn,
+        types::{Constructor, DefaultConstructor},
     };
 
     const RECV: u8 = 0;
     const SEND: u8 = 1;
     const SPAWN: u8 = 2;
     const SELF: u8 = 3;
+    const AWAIT: u8 = 4;
+    const RESOLVE: u8 = 5;
+    const REJECT: u8 = 6;
+    const ASYNC: u8 = 7;
+    const REPLY: u8 = 8;
     const UNBOUND: usize = usize::MAX;
     const SPIN: u32 = 2048;
 
@@ -78,6 +95,98 @@ mod _greenproc {
         cmd(vm, SELF, vec![])
     }
 
+    /// Command: wait until promise `p` settles (`v = yield await_(p)`); a rejection is raised.
+    #[pyfunction]
+    fn await_(p: PyRef<PyPromise>, vm: &VirtualMachine) -> PyTupleRef {
+        cmd(vm, AWAIT, vec![p.into()])
+    }
+
+    /// Command: fulfil promise `p` with `v` (`yield resolve(p, v)`); `v` is sent like a message.
+    /// Settling a promise that is already settled does nothing.
+    #[pyfunction]
+    fn resolve(p: PyRef<PyPromise>, v: PyObjectRef, vm: &VirtualMachine) -> PyTupleRef {
+        cmd(vm, RESOLVE, vec![p.into(), v])
+    }
+
+    /// Command: fulfil promise `p` with `v` and give `p` up (`yield reply(p, v)`): the caller's local
+    /// names for `p` are unbound, so that an awaiter can hold the last reference and take `v`
+    /// without a copy. For a server answering a request that carried `p`.
+    #[pyfunction]
+    fn reply(p: PyRef<PyPromise>, v: PyObjectRef, vm: &VirtualMachine) -> PyTupleRef {
+        cmd(vm, REPLY, vec![p.into(), v])
+    }
+
+    /// Command: reject promise `p` with exception `exc` (`yield reject(p, exc)`).
+    #[pyfunction]
+    fn reject(p: PyRef<PyPromise>, exc: PyBaseExceptionRef, vm: &VirtualMachine) -> PyTupleRef {
+        cmd(vm, REJECT, vec![p.into(), exc.into()])
+    }
+
+    /// Command: start `func(*args)` as a process and return a promise of its return value
+    /// (`p = yield async_(func, *args)`); an uncaught exception rejects the promise.
+    #[pyfunction]
+    fn async_(func: PyObjectRef, args: PosArgs, vm: &VirtualMachine) -> PyTupleRef {
+        let args = vm.ctx.new_tuple(args.into_vec());
+        cmd(vm, ASYNC, vec![func, args.into()])
+    }
+
+    const PENDING: u8 = 0;
+    const FULFILLED: u8 = 1;
+    const REJECTED: u8 = 2;
+    const TAKEN: u8 = 3;
+
+    #[derive(Debug, Default)]
+    struct PromiseCell {
+        state: u8,
+        value: Option<PyObjectRef>,
+        waiters: Vec<usize>,
+    }
+
+    // SAFETY: `value` is the only object reference in the cell
+    unsafe impl Traverse for PromiseCell {
+        fn traverse(&self, traverse_fn: &mut TraverseFn<'_>) {
+            self.value.traverse(traverse_fn);
+        }
+    }
+
+    /// A one-shot cell (JS-style promise). Awaiting copies the value into the awaiting process,
+    /// except that an awaiter holding the only reference to the promise takes the value itself
+    /// (the promise is consumed and the awaiter's local names for it are unbound); immutable
+    /// values are shared. The handle itself is shared freely between processes.
+    #[pyattr]
+    #[pyclass(name = "Promise", module = "_greenproc", traverse)]
+    #[derive(Debug, Default, PyPayload)]
+    struct PyPromise {
+        cell: PyMutex<PromiseCell>,
+    }
+
+    impl DefaultConstructor for PyPromise {}
+
+    #[pyclass(with(Constructor))]
+    impl PyPromise {
+        /// "pending", "fulfilled", "rejected" or "taken" (moved to an awaiter)
+        #[pygetset]
+        fn state(zelf: &Py<Self>) -> &'static str {
+            let state = zelf.cell.lock().state;
+            match state {
+                PENDING => "pending",
+                FULFILLED => "fulfilled",
+                REJECTED => "rejected",
+                _ => "taken",
+            }
+        }
+
+        #[pymethod]
+        fn __copy__(zelf: PyRef<Self>) -> PyRef<Self> {
+            zelf
+        }
+
+        #[pymethod]
+        fn __deepcopy__(zelf: PyRef<Self>, _memo: PyObjectRef) -> PyRef<Self> {
+            zelf
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SendMode {
         Auto,
@@ -98,6 +207,10 @@ mod _greenproc {
         throw: Option<PyBaseExceptionRef>,
         want_recv: bool,
         pending: Option<(usize, PyObjectRef)>,
+        /// awaited promise (the process waits until it settles)
+        want_promise: Option<PyRef<PyPromise>>,
+        /// promise settled by this process's return value or uncaught exception (`async_`)
+        on_exit: Option<PyRef<PyPromise>>,
         heap: fb::Heap,
         alive: bool,
     }
@@ -137,6 +250,8 @@ mod _greenproc {
         suspends: AtomicU64,
         slices: AtomicU64,
         heaps: AtomicU64,
+        awaits: AtomicU64,
+        settled: AtomicU64,
         batched: AtomicU64,
         pushes: AtomicU64,
     }
@@ -189,6 +304,8 @@ mod _greenproc {
                     throw: None,
                     want_recv: false,
                     pending: None,
+                    want_promise: None,
+                    on_exit: None,
                     heap: fb::Heap::NULL,
                     alive: true,
                 }),
@@ -344,26 +461,12 @@ mod _greenproc {
                     Ok(msg)
                 }
                 SendMode::Move | SendMode::Auto => {
-                    let frame = r#gen.and_then(|g| g.as_coro().frame_opt());
-                    // SAFETY: the generator is suspended at its `yield`, so its frame is not executing
-                    let locals = frame.as_ref().map_or(0, |f| unsafe {
-                        f.fastlocals()
-                            .iter()
-                            .filter(|x| x.as_ref().is_some_and(|x| x.is(&msg)))
-                            .count()
-                    });
-                    if is_isolated(&msg, 1 + locals, 0) {
-                        if locals > 0
-                            && let Some(f) = &frame
-                        {
-                            // SAFETY: as above
-                            for x in unsafe { f.fastlocals_mut() } {
-                                if x.as_ref().is_some_and(|x| x.is(&msg)) {
-                                    *x = None;
-                                }
-                            }
-                            self.stats.unbound.fetch_add(locals as u64, Relaxed);
-                        }
+                    let frames = frames(r#gen, vm);
+                    let mut lr = LocalRefs::new(&frames);
+                    if is_isolated(&msg, 1, 0, &mut lr) {
+                        // the sender gives up its local names for the parts that move
+                        let n = lr.unbind(&frames);
+                        self.stats.unbound.fetch_add(n as u64, Relaxed);
                         self.stats.moved.fetch_add(1, Relaxed);
                         Ok(msg)
                     } else if self.mode == SendMode::Move {
@@ -377,11 +480,120 @@ mod _greenproc {
             }
         }
 
+        /// Settle `pr` (first settlement wins) and wake its waiters.
+        fn settle(&self, pr: PyRef<PyPromise>, ok: bool, v: PyObjectRef) {
+            let waiters = {
+                let mut c = pr.cell.lock();
+                if c.state != PENDING {
+                    return;
+                }
+                c.state = if ok { FULFILLED } else { REJECTED };
+                c.value = Some(v);
+                core::mem::take(&mut c.waiters)
+            };
+            drop(pr); // before the waiters run: one of them may then hold the last reference
+            self.stats.settled.fetch_add(1, Relaxed);
+            for w in waiters {
+                if let Some(wp) = self.proc(w) {
+                    self.schedule(w, &wp);
+                }
+            }
+        }
+
+        /// The awaited value, or None while `pr` is pending (`pid` is then registered as a waiter).
+        /// `pr` is the caller's own reference (the one the process held while waiting).
+        fn take_settled(
+            &self,
+            pid: usize,
+            pr: &PyRef<PyPromise>,
+            r#gen: Option<&PyRef<PyGenerator>>,
+            vm: &VirtualMachine,
+        ) -> Option<PyResult> {
+            let mut c = pr.cell.lock();
+            let v = match c.state {
+                PENDING => {
+                    if !c.waiters.contains(&pid) {
+                        c.waiters.push(pid);
+                    }
+                    return None;
+                }
+                REJECTED => {
+                    let exc = c.value.clone().expect("rejected promise has an exception");
+                    drop(c);
+                    let exc = exc
+                        .downcast::<PyBaseException>()
+                        .unwrap_or_else(|_| vm.new_runtime_error("bad rejection"));
+                    return Some(Err(exc));
+                }
+                TAKEN => {
+                    return Some(Err(vm.new_value_error(
+                        "the promise's value was moved to another awaiter",
+                    )));
+                }
+                _ => c.value.clone().expect("fulfilled promise has a value"),
+            };
+            self.stats.awaits.fetch_add(1, Relaxed);
+            if self.mode == SendMode::Share || is_deep_immutable(&v, 0) {
+                self.stats.shared.fetch_add(1, Relaxed);
+                return Some(Ok(v));
+            }
+            if self.mode != SendMode::Copy {
+                // the last reference to the promise: take the value and consume the promise
+                let frames = frames(r#gen, vm);
+                let locals = frame_locals(&frames, pr.as_object());
+                if pr.as_object().strong_count() == 1 + locals {
+                    c.state = TAKEN;
+                    c.value = None;
+                    drop(c);
+                    if locals > 0 {
+                        unbind_locals(&frames, pr.as_object());
+                        self.stats.unbound.fetch_add(locals as u64, Relaxed);
+                    }
+                    self.stats.moved.fetch_add(1, Relaxed);
+                    return Some(Ok(v));
+                }
+                if self.mode == SendMode::Move {
+                    return Some(Err(vm.new_value_error(
+                        "awaited promise is shared: its mutable value would be aliased",
+                    )));
+                }
+            }
+            drop(c);
+            Some(self.deep_copy(v, vm))
+        }
+
+        /// Start `func(*args)`; each argument is sent like a message (moved, copied or shared).
+        fn start(
+            &self,
+            func: PyObjectRef,
+            args: Vec<PyObjectRef>,
+            r#gen: Option<&PyRef<PyGenerator>>,
+            on_exit: Option<PyRef<PyPromise>>,
+            vm: &VirtualMachine,
+        ) -> PyResult<usize> {
+            let args = args
+                .into_iter()
+                .map(|a| self.transfer(a, r#gen, vm))
+                .collect::<PyResult<Vec<_>>>()?;
+            let g = func.call(FuncArgs::from(args), vm)?;
+            let g = g
+                .downcast::<PyGenerator>()
+                .map_err(|_| vm.new_type_error("spawn needs a generator function"))?;
+            let new = self.new_proc(g);
+            if let Some(np) = self.proc(new) {
+                np.body.lock().on_exit = on_exit;
+                self.schedule(new, &np);
+            }
+            Ok(new)
+        }
+
         fn die(&self, p: &Proc, body: &mut Body) {
             body.alive = false;
             body.r#gen = None;
             body.resume = None;
             body.pending = None;
+            body.want_promise = None;
+            body.on_exit = None;
             fb::set_current_heap(fb::Heap::NULL);
             let h = core::mem::replace(&mut body.heap, fb::Heap::NULL);
             heap_release(h);
@@ -435,7 +647,19 @@ mod _greenproc {
                     body.pending = Some((to, msg));
                     return;
                 }
-                let value = if body.want_recv {
+                let value = if let Some(pr) = body.want_promise.take() {
+                    match self.take_settled(pid, &pr, body.r#gen.as_ref(), vm) {
+                        None => {
+                            body.want_promise = Some(pr);
+                            return; // wait until the promise settles
+                        }
+                        Some(Ok(v)) => v,
+                        Some(Err(exc)) => {
+                            body.throw = Some(exc);
+                            vm.ctx.none()
+                        }
+                    }
+                } else if body.want_recv {
                     match self.receive(p) {
                         Some(m) => {
                             body.want_recv = false;
@@ -471,6 +695,15 @@ mod _greenproc {
                         }
                     }
                     Ok(PyIterReturn::StopIteration(ret)) => {
+                        if let Some(pr) = body.on_exit.take() {
+                            let ret = ret.unwrap_or_else(|| vm.ctx.none());
+                            match self.transfer(ret, body.r#gen.as_ref(), vm) {
+                                Ok(v) => self.settle(pr, true, v),
+                                Err(exc) => self.settle(pr, false, exc.into()),
+                            }
+                            self.die(p, body);
+                            return;
+                        }
                         if pid == 0 {
                             *self.result.lock() = Some(ret.unwrap_or_else(|| vm.ctx.none()));
                             self.done.store(true, SeqCst);
@@ -479,6 +712,11 @@ mod _greenproc {
                         return;
                     }
                     Err(exc) => {
+                        if let Some(pr) = body.on_exit.take() {
+                            self.settle(pr, false, exc.into());
+                            self.die(p, body);
+                            return;
+                        }
                         if pid == 0 {
                             *self.error.lock() = Some(exc); // re-raised by run()
                             self.done.store(true, SeqCst);
@@ -525,20 +763,49 @@ mod _greenproc {
                         body.pending = Some((to, msg));
                     }
                 }
-                SPAWN => {
+                SPAWN | ASYNC => {
                     let func = item(1)?;
+                    // only the arguments themselves may hold references (not the args tuple)
                     let args = item(2)?
                         .downcast::<PyTuple>()
-                        .map_err(|_| vm.new_type_error("bad spawn"))?;
-                    let g = func.call(FuncArgs::from(args.as_slice().to_vec()), vm)?;
-                    let g = g
-                        .downcast::<PyGenerator>()
-                        .map_err(|_| vm.new_type_error("spawn needs a generator function"))?;
-                    let new = self.new_proc(g);
-                    if let Some(np) = self.proc(new) {
-                        self.schedule(new, &np);
+                        .map_err(|_| vm.new_type_error("bad spawn"))?
+                        .as_slice()
+                        .to_vec();
+                    drop(t);
+                    if tag == SPAWN {
+                        let new = self.start(func, args, body.r#gen.as_ref(), None, vm)?;
+                        body.resume = Some(vm.ctx.new_int(new).into());
+                    } else {
+                        let pr = PyPromise::default().into_ref(&vm.ctx);
+                        self.start(func, args, body.r#gen.as_ref(), Some(pr.clone()), vm)?;
+                        body.resume = Some(pr.into());
                     }
-                    body.resume = Some(vm.ctx.new_int(new).into());
+                }
+                AWAIT => {
+                    let pr = item(1)?
+                        .downcast::<PyPromise>()
+                        .map_err(|_| vm.new_type_error("await_ needs a Promise"))?;
+                    drop(t); // the command tuple must not count as a reference to the promise
+                    body.want_promise = Some(pr);
+                }
+                RESOLVE | REJECT | REPLY => {
+                    let pr = item(1)?
+                        .downcast::<PyPromise>()
+                        .map_err(|_| vm.new_type_error("resolve/reject need a Promise"))?;
+                    let v = item(2)?;
+                    drop(t);
+                    if tag == REPLY {
+                        let frames = frames(body.r#gen.as_ref(), vm);
+                        let n = frame_locals(&frames, pr.as_object());
+                        unbind_locals(&frames, pr.as_object());
+                        self.stats.unbound.fetch_add(n as u64, Relaxed);
+                    }
+                    if tag != REJECT {
+                        let v = self.transfer(v, body.r#gen.as_ref(), vm)?;
+                        self.settle(pr, true, v);
+                    } else {
+                        self.settle(pr, false, v);
+                    }
                 }
                 SELF => body.resume = Some(vm.ctx.new_int(pid).into()),
                 _ => return Err(vm.new_value_error("unknown _greenproc command")),
@@ -673,39 +940,178 @@ mod _greenproc {
         }
     }
 
-    /// A message part is isolated when every mutable container in it is referenced only by its parent
-    /// (`expected` references) and its leaves are immutable atoms. Immutable values can be shared.
-    fn is_isolated(obj: &PyObject, expected: usize, depth: usize) -> bool {
-        if depth > 10_000 {
-            return false;
+    /// The frames of a suspended process: its generator's frame and those of the generators it
+    /// delegates to with `yield from` (the innermost one is the one that yielded the command).
+    fn frames(r#gen: Option<&PyRef<PyGenerator>>, vm: &VirtualMachine) -> Vec<FrameObjectRef> {
+        let mut out = Vec::new();
+        let mut g = r#gen.cloned();
+        while let Some(cur) = g {
+            if let Some(f) = cur.as_coro().frame_opt() {
+                out.push(f);
+            }
+            g = cur
+                .as_object()
+                .get_attr("gi_yieldfrom", vm)
+                .ok()
+                .and_then(|y| y.downcast::<PyGenerator>().ok());
+            if out.len() > 1000 {
+                break;
+            }
         }
-        if obj.downcast_ref::<PyNone>().is_some()
+        out
+    }
+
+    /// How many local variables of the process's suspended frames name `obj`.
+    fn frame_locals(frames: &[FrameObjectRef], obj: &PyObject) -> usize {
+        frames
+            .iter()
+            // SAFETY: the process is suspended at its `yield`, so none of its frames is executing
+            .map(|f| unsafe {
+                f.fastlocals()
+                    .iter()
+                    .filter(|x| x.as_ref().is_some_and(|x| x.is(obj)))
+                    .count()
+            })
+            .sum()
+    }
+
+    /// References to message parts from the sender's local variables: they do not keep a part
+    /// from moving, but the locals that name a moved part are unbound.
+    struct LocalRefs {
+        counts: std::collections::HashMap<usize, usize>,
+        hit: Vec<usize>,
+    }
+
+    impl LocalRefs {
+        fn new(frames: &[FrameObjectRef]) -> Self {
+            let mut counts = std::collections::HashMap::new();
+            for f in frames {
+                // SAFETY: as in `frame_locals`
+                for x in unsafe { f.fastlocals() }.iter().flatten() {
+                    if !is_atom(x) {
+                        *counts
+                            .entry(x.as_object() as *const PyObject as usize)
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            Self {
+                counts,
+                hit: Vec::new(),
+            }
+        }
+
+        fn extra(&self, obj: &PyObject) -> usize {
+            if self.counts.is_empty() {
+                return 0;
+            }
+            self.counts
+                .get(&(obj as *const PyObject as usize))
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn hit(&mut self, obj: &PyObject) {
+            self.hit.push(obj as *const PyObject as usize);
+        }
+
+        /// Unbind the locals that name a part counted with `hit`; returns how many.
+        fn unbind(&self, frames: &[FrameObjectRef]) -> usize {
+            let mut n = 0;
+            if self.hit.is_empty() {
+                return 0;
+            }
+            for f in frames {
+                // SAFETY: as in `frame_locals`
+                for x in unsafe { f.fastlocals_mut() } {
+                    if x.as_ref().is_some_and(|o| {
+                        self.hit
+                            .contains(&(o.as_object() as *const PyObject as usize))
+                    }) {
+                        *x = None;
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+    }
+
+    /// Unbind the local variables of the process's suspended frames that name `obj`.
+    fn unbind_locals(frames: &[FrameObjectRef], obj: &PyObject) {
+        for f in frames {
+            // SAFETY: as in `frame_locals`
+            for x in unsafe { f.fastlocals_mut() } {
+                if x.as_ref().is_some_and(|x| x.is(obj)) {
+                    *x = None;
+                }
+            }
+        }
+    }
+
+    /// Values passed between processes by reference: immutable atoms, and handles (promises,
+    /// functions, methods, classes) that a process uses but does not own.
+    fn is_atom(obj: &PyObject) -> bool {
+        obj.downcast_ref::<PyNone>().is_some()
             || obj.downcast_ref::<PyInt>().is_some()
             || obj.downcast_ref::<PyFloat>().is_some()
             || obj.downcast_ref::<PyStr>().is_some()
             || obj.downcast_ref::<PyBytes>().is_some()
             || obj.downcast_ref::<PyComplex>().is_some()
             || obj.downcast_ref::<PyFrozenSet>().is_some()
-        {
+            || obj.downcast_ref::<PyPromise>().is_some()
+            || obj.downcast_ref::<PyFunction>().is_some()
+            || obj.downcast_ref::<PyBoundMethod>().is_some()
+            || obj.downcast_ref::<PyType>().is_some()
+    }
+
+    /// A message part is isolated when every mutable container in it is referenced only by its parent
+    /// (`expected` references) and by the sender's local variables, and its leaves are immutable
+    /// atoms. Immutable values can be shared.
+    fn is_isolated(obj: &PyObject, expected: usize, depth: usize, lr: &mut LocalRefs) -> bool {
+        if depth > 10_000 {
+            return false;
+        }
+        if is_atom(obj) {
             return true;
         }
+        let rc = obj.strong_count();
+        let extra = lr.extra(obj);
         if let Some(t) = obj.downcast_ref::<PyTuple>() {
             // a tuple may be shared only if everything below it is immutable; otherwise it is a container
-            return t.as_slice().iter().all(|x| is_isolated(x, 1, depth + 1))
-                && (obj.strong_count() <= expected
-                    || t.as_slice().iter().all(|x| is_deep_immutable(x, depth + 1)));
+            if !t
+                .as_slice()
+                .iter()
+                .all(|x| is_isolated(x, 1, depth + 1, lr))
+            {
+                return false;
+            }
+            if rc <= expected || t.as_slice().iter().all(|x| is_deep_immutable(x, depth + 1)) {
+                return true;
+            }
+            if rc <= expected + extra {
+                lr.hit(obj);
+                return true;
+            }
+            return false;
         }
-        if obj.strong_count() > expected {
+        if rc > expected + extra {
             return is_deep_immutable(obj, depth);
         }
+        if rc > expected {
+            lr.hit(obj);
+        }
         if let Some(l) = obj.downcast_ref::<PyList>() {
-            return l.borrow_vec().iter().all(|x| is_isolated(x, 1, depth + 1));
+            return l
+                .borrow_vec()
+                .iter()
+                .all(|x| is_isolated(x, 1, depth + 1, lr));
         }
         if let Some(d) = obj.downcast_ref::<PyDict>() {
             return d
                 .items_vec()
                 .iter()
-                .all(|(k, v)| is_deep_immutable(k, depth + 1) && is_isolated(v, 2, depth + 1));
+                .all(|(k, v)| is_deep_immutable(k, depth + 1) && is_isolated(v, 2, depth + 1, lr));
         }
         false
     }
@@ -714,14 +1120,7 @@ mod _greenproc {
         if depth > 10_000 {
             return false;
         }
-        if obj.downcast_ref::<PyNone>().is_some()
-            || obj.downcast_ref::<PyInt>().is_some()
-            || obj.downcast_ref::<PyFloat>().is_some()
-            || obj.downcast_ref::<PyStr>().is_some()
-            || obj.downcast_ref::<PyBytes>().is_some()
-            || obj.downcast_ref::<PyComplex>().is_some()
-            || obj.downcast_ref::<PyFrozenSet>().is_some()
-        {
+        if is_atom(obj) {
             return true;
         }
         if let Some(t) = obj.downcast_ref::<PyTuple>() {
@@ -837,6 +1236,8 @@ mod _greenproc {
             b.r#gen = None;
             b.resume = None;
             b.pending = None;
+            b.want_promise = None;
+            b.on_exit = None;
             p.mbox.lock().q.clear();
         }
         drop(procs);
@@ -847,7 +1248,7 @@ mod _greenproc {
         let result = sys.result.lock().take();
         if sys.deadlock.load(SeqCst) && result.is_none() {
             return Err(vm.new_runtime_error(format!(
-                "_greenproc deadlock: {alive} processes wait for messages that cannot arrive"
+                "_greenproc deadlock: {alive} processes wait for messages or promises that cannot arrive"
             )));
         }
         let s = &sys.stats;
@@ -862,6 +1263,8 @@ mod _greenproc {
             ("suspends", s.suspends.load(Relaxed)),
             ("slices", s.slices.load(Relaxed)),
             ("heaps", s.heaps.load(Relaxed)),
+            ("awaits", s.awaits.load(Relaxed)),
+            ("settled", s.settled.load(Relaxed)),
             ("batched_frees", s.batched.load(Relaxed)),
             ("batch_pushes", s.pushes.load(Relaxed)),
             ("alive_at_end", alive as u64),
