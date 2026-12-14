@@ -601,6 +601,18 @@ impl Coro {
         names[index]
     }
 
+    /// Experimental (fip-beam `become`): whether this suspended generator may be turned back into
+    /// a just-created one (no exception state saved for a handler it is inside).
+    pub(crate) fn reusable(&self) -> bool {
+        self.suspended() && self.exception.deref().is_none()
+    }
+
+    /// Experimental (fip-beam `become`): the caller has reset and refilled the frame, so this
+    /// generator is again one that has not started.
+    pub(crate) fn mark_unstarted(&self) {
+        self.started.store(false);
+    }
+
     pub fn suspended(&self) -> bool {
         !self.closed.load() && !self.running() && self.started()
     }

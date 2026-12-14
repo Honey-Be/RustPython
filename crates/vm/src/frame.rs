@@ -9604,6 +9604,7 @@ impl ExecutingFrame<'_> {
         }
         target
     }
+    #[inline(never)]
     fn execute_make_function(&mut self, vm: &VirtualMachine) -> FrameResult {
         // MakeFunction only takes code object, no flags
         let code_obj: PyRef<PyCode> = self
@@ -9613,6 +9614,13 @@ impl ExecutingFrame<'_> {
 
         // Create function with minimal attributes
         let func_obj = PyFunction::new(code_obj, self.globals.to_owned(), vm)?.into_pyobject(vm);
+        // Experimental (fip-beam, RUSTPYTHON_IMMORTAL_DEFS=1): a function defined at module or
+        // class level lives as long as its module in practice; making it immortal takes the
+        // reference counting of every call and global load of it off the shared cache line
+        // (what CPython's free-threaded build gets from deferred reference counting).
+        if immortal_defs() && !self.code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
+            func_obj.make_immortal();
+        }
 
         self.push_value(func_obj);
         Ok(None)
@@ -12908,4 +12916,12 @@ fn suspended_delegate<'a>(
         }
     }
     None
+}
+
+/// Whether module- and class-level functions are made immortal (`RUSTPYTHON_IMMORTAL_DEFS=1`).
+fn immortal_defs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rustpython_host_env::os::var_os("RUSTPYTHON_IMMORTAL_DEFS").is_some_and(|v| v == "1")
+    })
 }

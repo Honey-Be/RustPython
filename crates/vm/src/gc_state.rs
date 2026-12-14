@@ -201,6 +201,58 @@ type GcMap<K, V> = std::collections::HashMap<K, V, GcBuildHasher>;
 /// here is shared because the lists are: an object is untracked from
 /// `default_dealloc`, where no interpreter is in scope, so it has to be findable
 /// without one.
+/// Experimental (fip-beam): new objects are tracked first in a nursery shard of the allocating
+/// thread instead of the shared gen0 list, so that threads allocating at the same time do not
+/// contend for one lock and one counter (as BEAM keeps a young heap per process). A collection,
+/// `gc.get_objects()`, `gc.get_count()` and `gc.freeze()` first move the nurseries into gen0.
+/// An object in a nursery has generation `GC_NURSERY` and its shard index in `gc_refs`.
+pub(crate) const GC_NURSERY: u8 = 4;
+const NURSERY_SHARDS: usize = 64;
+/// A thread checks the collection threshold every this many objects it tracks.
+const NURSERY_CHECK_EVERY: usize = 16;
+
+#[repr(align(64))]
+struct NurseryShard {
+    list: PyMutex<LinkedList<GcLink>>,
+    count: AtomicUsize,
+}
+
+impl NurseryShard {
+    const fn new() -> Self {
+        Self {
+            list: PyMutex::new(LinkedList::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+std::thread_local! {
+    static MY_SHARD: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+}
+
+fn my_shard() -> usize {
+    MY_SHARD
+        .try_with(|c| {
+            let s = c.get();
+            if s != usize::MAX {
+                return s;
+            }
+            let s = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % NURSERY_SHARDS;
+            c.set(s);
+            s
+        })
+        .unwrap_or(0)
+}
+
+/// Whether the per-thread nursery is on (`RUSTPYTHON_GC_NURSERY=1`; read once).
+fn nursery_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rustpython_host_env::os::var_os("RUSTPYTHON_GC_NURSERY").is_some_and(|v| v == "1")
+    })
+}
+
 pub struct GcState {
     /// Per-generation intrusive linked lists for object tracking.
     /// Objects start in gen0, survivors are promoted to gen1, then gen2.
@@ -224,6 +276,8 @@ pub struct GcState {
     /// collection adopts them — tags them `GC_NO_OWNER` again — as it walks,
     /// rather than leaving them for a collector that will never come.
     retired: PyMutex<Vec<GcOwner>>,
+    /// Per-thread nursery shards in front of gen0 (`RUSTPYTHON_GC_NURSERY=1`).
+    nursery: [NurseryShard; NURSERY_SHARDS],
 }
 
 // SAFETY: All fields are either inherently Send/Sync (atomics, RwLock, Mutex) or protected by PyMutex.
@@ -258,7 +312,42 @@ impl GcState {
             collecting: PyMutex::new(()),
             next_owner: AtomicU16::new(GC_NO_OWNER + 1),
             retired: PyMutex::new(Vec::new()),
+            nursery: [const { NurseryShard::new() }; NURSERY_SHARDS],
         }
+    }
+
+    /// Move every nursery shard into gen0. Lock order: shard → gen0.
+    fn flush_nursery(&self) {
+        if !nursery_enabled() {
+            return;
+        }
+        let mut moved = 0usize;
+        for shard in &self.nursery {
+            if shard.count.load(Ordering::Relaxed) == 0 && shard.list.lock().is_empty() {
+                continue;
+            }
+            let mut list = shard.list.lock();
+            let mut gen0 = self.generation_lists[0].write();
+            while let Some(obj) = list.pop_front() {
+                unsafe { obj.as_ref().set_gc_generation(0) };
+                gen0.push_front(obj);
+                moved += 1;
+            }
+            shard.count.store(0, Ordering::Relaxed);
+        }
+        if moved > 0 {
+            self.counts[0].fetch_add(moved, Ordering::Relaxed);
+        }
+    }
+
+    fn nursery_count(&self) -> usize {
+        if !nursery_enabled() {
+            return 0;
+        }
+        self.nursery
+            .iter()
+            .map(|s| s.count.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Reserve a tag for a new interpreter. Tags are never reused; exhausting
@@ -288,7 +377,7 @@ impl GcState {
     /// per interpreter.
     pub fn get_count(&self) -> (usize, usize, usize) {
         (
-            self.counts[0].load(Ordering::Relaxed),
+            self.counts[0].load(Ordering::Relaxed) + self.nursery_count(),
             self.counts[1].load(Ordering::Relaxed),
             self.counts[2].load(Ordering::Relaxed),
         )
@@ -323,14 +412,23 @@ impl GcState {
     ///
     /// # Safety
     /// obj must be a valid pointer to a PyObject whose `gc_bits` is still `0`.
-    unsafe fn track_object_fresh(&self, obj: NonNull<PyObject>, owner: GcOwner) {
+    unsafe fn track_object_fresh(&self, obj: NonNull<PyObject>, owner: GcOwner) -> usize {
         let obj_ref = unsafe { obj.as_ref() };
         obj_ref.init_gc_tracked_bit();
-        obj_ref.set_gc_generation(0);
         obj_ref.set_gc_owner(owner);
+        if nursery_enabled() {
+            let s = my_shard();
+            let shard = &self.nursery[s];
+            obj_ref.set_gc_refs_raw(s as u32);
+            obj_ref.set_gc_generation(GC_NURSERY);
+            shard.list.lock().push_front(obj);
+            return shard.count.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        obj_ref.set_gc_generation(0);
 
         self.generation_lists[0].write().push_front(obj);
         self.counts[0].fetch_add(1, Ordering::Relaxed);
+        0
     }
 
     /// Track two freshly allocated objects as one push under one list lock.
@@ -343,6 +441,13 @@ impl GcState {
     /// Both must be valid pointers to PyObjects whose `gc_bits` is still `0`.
     unsafe fn track_pair_fresh(&self, a: NonNull<PyObject>, b: NonNull<PyObject>, owner: GcOwner) {
         debug_assert_ne!(a, b);
+        if nursery_enabled() {
+            unsafe {
+                self.track_object_fresh(a, owner);
+                self.track_object_fresh(b, owner);
+            }
+            return;
+        }
         for obj in [a, b] {
             let obj_ref = unsafe { obj.as_ref() };
             obj_ref.init_gc_tracked_bit();
@@ -370,6 +475,19 @@ impl GcState {
         loop {
             let obj_gen = obj_ref.gc_generation();
 
+            if obj_gen == GC_NURSERY {
+                let shard = &self.nursery[obj_ref.gc_refs() as usize % NURSERY_SHARDS];
+                let mut list = shard.list.lock();
+                if obj_ref.gc_generation() != GC_NURSERY {
+                    continue; // flushed into gen0 meanwhile
+                }
+                if unsafe { list.remove(obj) }.is_some() {
+                    release_count(&shard.count);
+                    obj_ref.clear_gc_tracked();
+                    obj_ref.set_gc_generation(GC_UNTRACKED);
+                }
+                return;
+            }
             let (list_lock, count) = if obj_gen <= 2 {
                 (
                     &self.generation_lists[obj_gen as usize] as &PyRwLock<LinkedList<GcLink>>,
@@ -419,6 +537,7 @@ impl GcState {
         owner: GcOwner,
         include_permanent: bool,
     ) -> Vec<PyObjectRef> {
+        self.flush_nursery();
         fn collect_from_list(
             list: &LinkedList<GcLink>,
             owner: GcOwner,
@@ -457,7 +576,7 @@ impl GcState {
         }
 
         // Check gen0 threshold
-        let count0 = self.counts[0].load(Ordering::Relaxed) as u32;
+        let count0 = (self.counts[0].load(Ordering::Relaxed) + self.nursery_count()) as u32;
         let threshold0 = gc.generations[0].threshold();
         if threshold0 != 0 && i64::from(count0) > i64::from(threshold0) {
             #[cfg(feature = "threading")]
@@ -570,6 +689,9 @@ impl GcState {
         // aware; the exclusion above only serializes the fork/GC requesters.
         #[cfg(feature = "threading")]
         let mut stw = StopTheWorldGroup::new();
+
+        // Nursery objects join gen0 first (the world is stopped, so none is tracked meanwhile).
+        self.flush_nursery();
 
         // Step 1: Gather objects from generations 0..=generation
         // Hold read locks for the entire scan to prevent concurrent modifications.
@@ -1183,6 +1305,7 @@ impl GcState {
     /// generation).
     /// Lock order: generation_lists[i] → permanent_list (consistent with unfreeze).
     fn freeze(&self, owner: GcOwner) {
+        self.flush_nursery();
         let mut count = 0usize;
 
         for (gen_idx, gen_list) in self.generation_lists.iter().enumerate() {
@@ -1478,8 +1601,9 @@ pub(crate) unsafe fn track_new_object_impl(obj: NonNull<PyObject>, allow_collect
     };
     // SAFETY: as in `current_owner`.
     let gc = unsafe { gc.as_ref() };
-    unsafe { state.track_object_fresh(obj, gc.owner) };
-    if allow_collection {
+    let n = unsafe { state.track_object_fresh(obj, gc.owner) };
+    // With the nursery on, `n` is the thread's shard count: check the threshold every few objects
+    if allow_collection && (n == 0 || n.is_multiple_of(NURSERY_CHECK_EVERY)) {
         state.maybe_collect(gc);
     }
 }

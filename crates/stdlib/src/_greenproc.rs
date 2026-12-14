@@ -10,6 +10,7 @@
 //   yield resolve(p, v) / yield reject(p, exc)
 //   yield reply(p, v)             -- resolve and give p up (its local names are unbound)
 //   yield become(f, *args)        -- tail call: the process continues as f(*args) in constant space
+//   box = iso(v); v = box.take()  -- an isolated value as a capability: moving `box` is O(1)
 // Returning ends the process. run(main, *args) starts main as process 0 on `workers` OS threads and
 // returns (main's return value, stats) when main returns (or when no process can run any more).
 //
@@ -199,6 +200,83 @@ mod _greenproc {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct IsoCell(Option<PyObjectRef>);
+
+    // SAFETY: the content is the only object reference in an `Iso`
+    unsafe impl Traverse for IsoCell {
+        fn traverse(&self, traverse_fn: &mut TraverseFn<'_>) {
+            self.0.traverse(traverse_fn);
+        }
+    }
+
+    /// An isolated value carried as a capability (Pony's `iso`): `iso(v)` checks once that `v` is
+    /// isolated, and from then on the content is reachable only through the `Iso`, whose `take()`
+    /// hands it out and leaves the `Iso` empty. So an `Iso` with no other reference is unique in O(1):
+    /// sending it (alone or inside a message) moves it without walking the content.
+    #[pyattr]
+    #[pyclass(name = "Iso", module = "_greenproc", traverse)]
+    #[derive(Debug, Default, PyPayload)]
+    struct PyIso {
+        cell: PyMutex<IsoCell>,
+    }
+
+    #[pyclass]
+    impl PyIso {
+        /// The content; the `Iso` is empty afterwards.
+        #[pymethod]
+        fn take(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
+            zelf.cell
+                .lock()
+                .0
+                .take()
+                .ok_or_else(|| vm.new_value_error("Iso is empty (its content was taken)"))
+        }
+
+        #[pygetset]
+        fn empty(zelf: &Py<Self>) -> bool {
+            zelf.cell.lock().0.is_none()
+        }
+
+        /// A copy is a new `Iso` around a deep copy of the content.
+        #[pymethod]
+        fn __deepcopy__(
+            zelf: &Py<Self>,
+            memo: PyObjectRef,
+            vm: &VirtualMachine,
+        ) -> PyResult<PyRef<Self>> {
+            let v = zelf.cell.lock().0.clone();
+            let v = match v {
+                Some(v) => Some(
+                    vm.import("copy", 0)?
+                        .get_attr("deepcopy", vm)?
+                        .call((v, memo), vm)?,
+                ),
+                None => None,
+            };
+            Ok(Self {
+                cell: PyMutex::new(IsoCell(v)),
+            }
+            .into_ref(&vm.ctx))
+        }
+    }
+
+    /// `iso(v)`: wrap `v` as an `Iso`. `v` must be isolated (its mutable containers referenced only
+    /// from inside it; the argument itself is the one reference allowed to the root), otherwise
+    /// ValueError. This is the one O(size) check; moving the `Iso` afterwards is O(1).
+    #[pyfunction]
+    fn iso(v: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyRef<PyIso>> {
+        if !is_isolated(&v, 1, 0, &mut LocalRefs::default()) {
+            return Err(vm.new_value_error(
+                "iso: value is not isolated (a mutable part is also referenced from outside it)",
+            ));
+        }
+        Ok(PyIso {
+            cell: PyMutex::new(IsoCell(Some(v))),
+        }
+        .into_ref(&vm.ctx))
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SendMode {
         Auto,
@@ -225,6 +303,8 @@ mod _greenproc {
         on_exit: Option<PyRef<PyPromise>>,
         heap: fb::Heap,
         alive: bool,
+        /// execution slices run so far (`heap_after`)
+        slices: u32,
     }
 
     struct Proc {
@@ -234,6 +314,9 @@ mod _greenproc {
         dirty: AtomicBool,
         home: AtomicUsize,
         mcount: AtomicUsize,
+        /// The pid whose mailbox lists this process as a suspended sender (UNBOUND if none).
+        /// A sender waits on one mailbox at a time, so this replaces a scan of the waiter list.
+        waiting_on: AtomicUsize,
     }
 
     struct RunQInner {
@@ -264,6 +347,7 @@ mod _greenproc {
         heaps: AtomicU64,
         awaits: AtomicU64,
         becomes: AtomicU64,
+        reused: AtomicU64,
         settled: AtomicU64,
         batched: AtomicU64,
         pushes: AtomicU64,
@@ -278,10 +362,14 @@ mod _greenproc {
         mailbox: usize,
         mode: SendMode,
         heaps: bool,
+        /// own heap only from this many slices on (`heap_after`)
+        heap_after: u32,
         /// give the heap back (and become unbound) whenever the process waits for a message
         release_on_wait: bool,
         /// unbind the sender's locals that name a moved message (`unbind=True`)
         unbind: bool,
+        /// `become` to the running function reuses its generator and frame
+        reuse: bool,
         batch: bool,
         done: AtomicBool,
         deadlock: AtomicBool,
@@ -323,11 +411,13 @@ mod _greenproc {
                     on_exit: None,
                     heap: fb::Heap::NULL,
                     alive: true,
+                    slices: 0,
                 }),
                 scheduled: AtomicBool::new(false),
                 dirty: AtomicBool::new(false),
                 home: AtomicUsize::new(UNBOUND),
                 mcount: AtomicUsize::new(0),
+                waiting_on: AtomicUsize::new(UNBOUND),
             });
             let mut procs = self.procs.write();
             procs.push(p);
@@ -414,7 +504,12 @@ mod _greenproc {
             };
             let mut mb = p.mbox.lock();
             if mb.q.len() >= mb.cap {
-                if !mb.waiters.contains(&me) {
+                let registered = match self.proc(me) {
+                    // set and cleared only under this mailbox's lock
+                    Some(sp) => sp.waiting_on.swap(to, Relaxed) == to,
+                    None => mb.waiters.contains(&me),
+                };
+                if !registered {
                     mb.waiters.push_back(me);
                 }
                 return Err(msg);
@@ -440,10 +535,12 @@ mod _greenproc {
             } else {
                 None
             };
+            let waiter = waiter.and_then(|w| self.proc(w).map(|wp| (w, wp)));
+            if let Some((_, wp)) = &waiter {
+                wp.waiting_on.store(UNBOUND, Relaxed);
+            }
             drop(mb);
-            if let Some(w) = waiter
-                && let Some(wp) = self.proc(w)
-            {
+            if let Some((w, wp)) = waiter {
                 self.schedule(w, &wp); // a cell is free again: wake one suspended sender
             }
             m
@@ -636,7 +733,11 @@ mod _greenproc {
             self.stats.slices.fetch_add(1, Relaxed);
             let mut body = p.body.lock();
             if body.alive {
-                if self.heaps && body.heap.is_null() {
+                body.slices = body.slices.saturating_add(1);
+                // A process gets its own heap only from its `heap_after`-th slice on: a heap costs
+                // at least one 64 KiB page per size class it uses, too much for a short-lived or
+                // mostly idle process, whose blocks stay in the worker heap instead.
+                if self.heaps && body.heap.is_null() && body.slices > self.heap_after {
                     body.heap = heap_acquire();
                     self.stats.heaps.fetch_add(1, Relaxed);
                     if !body.heap.is_null() {
@@ -713,6 +814,7 @@ mod _greenproc {
                     ),
                     None => coro.send(r#gen.as_object(), value, vm),
                 };
+                drop(r#gen); // so that `become` can see the process's reference as the only one
                 match res {
                     Ok(PyIterReturn::Return(c)) => {
                         if let Err(exc) = self.command(pid, p, body, c, vm) {
@@ -801,8 +903,26 @@ mod _greenproc {
                         .to_vec();
                     drop(t);
                     // the arguments stay in this process: nothing to isolate or copy
+                    let mut args = FuncArgs::from(args);
+                    // A tail call to the function the process is running, from its only reference
+                    // to its generator: reuse the generator and its frame, as reference-counted reuse does.
+                    if self.reuse
+                        && let Some(f) = func.downcast_ref::<PyFunction>()
+                        && let Some(g) = body.r#gen.as_ref()
+                        && g.as_object().strong_count() == 1
+                    {
+                        match f.reuse_generator_frame(g, args, vm)? {
+                            Ok(()) => {
+                                body.resume = None;
+                                self.stats.becomes.fetch_add(1, Relaxed);
+                                self.stats.reused.fetch_add(1, Relaxed);
+                                return Ok(());
+                            }
+                            Err(a) => args = a,
+                        }
+                    }
                     let g = func
-                        .call(FuncArgs::from(args), vm)?
+                        .call(args, vm)?
                         .downcast::<PyGenerator>()
                         .map_err(|_| vm.new_type_error("become needs a generator function"))?;
                     let old = body.r#gen.replace(g);
@@ -1024,6 +1144,7 @@ mod _greenproc {
 
     /// References to message parts from the sender's local variables: they do not keep a part
     /// from moving, but the locals that name a moved part are unbound.
+    #[derive(Default)]
     struct LocalRefs {
         counts: std::collections::HashMap<usize, usize>,
         hit: Vec<usize>,
@@ -1148,6 +1269,10 @@ mod _greenproc {
         if rc > expected {
             lr.hit(obj);
         }
+        if obj.downcast_ref::<PyIso>().is_some() {
+            // the content is reachable only through the Iso: no need to look inside
+            return true;
+        }
         if let Some(l) = obj.downcast_ref::<PyList>() {
             return l
                 .borrow_vec()
@@ -1177,7 +1302,7 @@ mod _greenproc {
     }
 
     /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True,
-    ///     heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>) -> (result, stats)
+    ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True) -> (result, stats)
     #[pyfunction]
     fn run(mut fa: FuncArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let kw_usize = |fa: &mut FuncArgs, k: &str, d: usize| -> PyResult<usize> {
@@ -1190,6 +1315,10 @@ mod _greenproc {
         let mailbox = kw_usize(&mut fa, "mailbox", 64)?;
         let budget = kw_usize(&mut fa, "budget", 2000)?;
         let heaps = kw_bool(&mut fa, "heaps")?;
+        let heap_after: u32 = match fa.take_keyword("heap_after") {
+            Some(v) => v.try_to_value(vm)?,
+            None => 4,
+        };
         let batch = kw_bool(&mut fa, "batch")?;
         // Unbinding the sender's locals at run time and clearing them at their last use at compile
         // time (RUSTPYTHON_LAST_USE=1) are alternatives: code compiled with the latter may assume
@@ -1197,6 +1326,11 @@ mod _greenproc {
         let unbind = match fa.take_keyword("unbind") {
             Some(v) => v.try_to_bool(vm)?,
             None => rustpython_host_env::os::var_os("RUSTPYTHON_LAST_USE").is_none_or(|v| v != "1"),
+        };
+        // `become` to the running function reuses its generator and frame (reuse=False: always new)
+        let reuse = match fa.take_keyword("reuse") {
+            Some(v) => v.try_to_bool(vm)?,
+            None => true,
         };
         let heap_policy: Option<String> = fa
             .take_keyword("heap_policy")
@@ -1255,8 +1389,10 @@ mod _greenproc {
             mailbox: mailbox.max(1),
             mode,
             heaps: heaps && fb::ENABLED,
+            heap_after,
             release_on_wait,
             unbind,
+            reuse,
             batch: batch && fb::ENABLED,
             done: AtomicBool::new(false),
             deadlock: AtomicBool::new(false),
@@ -1320,6 +1456,7 @@ mod _greenproc {
             ("heaps", s.heaps.load(Relaxed)),
             ("awaits", s.awaits.load(Relaxed)),
             ("becomes", s.becomes.load(Relaxed)),
+            ("reused", s.reused.load(Relaxed)),
             ("settled", s.settled.load(Relaxed)),
             ("batched_frees", s.batched.load(Relaxed)),
             ("batch_pushes", s.pushes.load(Relaxed)),

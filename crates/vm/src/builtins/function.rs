@@ -21,6 +21,8 @@ use crate::{
 };
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use itertools::Itertools;
+#[cfg(not(feature = "threading"))]
+use rustpython_common::atomic::Radium;
 #[cfg(feature = "jit")]
 use rustpython_jit::CompiledCode;
 
@@ -687,6 +689,61 @@ impl Py<PyFunction> {
             }
         }
         result
+    }
+
+    /// Experimental (fip-beam `become`, a tail call between generator states): reuse the frame of
+    /// `generator`, a suspended generator of this function that nothing else refers to, for the call
+    /// `self(*func_args)`, as reference-counted reuse takes over the cell of a value at its last use. The frame's locals
+    /// and stack are dropped, `func_args` are bound as for a new call and the preamble runs again,
+    /// so the generator is again one that has not started. Gives the arguments back, changing
+    /// nothing, when the frame cannot be reused: another function or one with cells, tracing or
+    /// frame introspection data, or a suspension point inside a `try` or `with`.
+    pub fn reuse_generator_frame(
+        &self,
+        generator: &crate::builtins::PyGenerator,
+        func_args: FuncArgs,
+        vm: &VirtualMachine,
+    ) -> PyResult<Result<(), FuncArgs>> {
+        let code: &Py<PyCode> = &self.code;
+        let coro = generator.as_coro();
+        if !code.flags.contains(bytecode::CodeFlags::GENERATOR)
+            || !code.flags.contains(bytecode::CodeFlags::NEWLOCALS)
+            || !code.cellvars.is_empty()
+            || !code.freevars.is_empty()
+            || vm.use_tracing.get()
+            || !coro.reusable()
+        {
+            return Ok(Err(func_args));
+        }
+        let Some(frame) = coro.frame_opt() else {
+            return Ok(Err(func_args));
+        };
+        let iframe = frame.iframe();
+        if !core::ptr::eq(iframe.func_obj, self.as_object()) || iframe.cold_opt().is_some() {
+            return Ok(Err(func_args));
+        }
+        // Only the generator-wide handler (StopIteration -> RuntimeError, the last handler of the
+        // code) may cover the suspension point: a `try` or `with` around it has cleanup to run.
+        let table = &code.exceptiontable;
+        let last_target = bytecode::decode_exception_table(table)
+            .iter()
+            .map(|e| e.target)
+            .max();
+        let lasti = iframe.lasti.load(Relaxed);
+        if let Some(e) = bytecode::find_exception_handler(table, lasti)
+            && Some(e.target) != last_target
+        {
+            return Ok(Err(func_args));
+        }
+        frame.clear_locals_and_stack();
+        iframe.lasti.store(0, Relaxed);
+        iframe
+            .prev_line
+            .set(code.first_line_number.map_or(0, |l| l.get() as u32));
+        self.fill_locals_from_args(&frame, func_args, vm)?;
+        vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
+        coro.mark_unstarted();
+        Ok(Ok(()))
     }
 
     /// Create generator, coroutine, or async generator from a FrameObject.

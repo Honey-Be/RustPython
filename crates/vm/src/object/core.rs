@@ -2136,6 +2136,13 @@ impl PyObject {
         self.set_gc_bit(GcBits::COLLECTING);
     }
 
+    /// Experimental (fip-beam): outside a collection `gc_refs` is free, and a
+    /// gen0 object waiting in a per-thread nursery shard keeps the shard's index there.
+    #[inline]
+    pub(crate) fn set_gc_refs_raw(&self, v: u32) {
+        self.0.gc_refs.store(v, Ordering::Relaxed);
+    }
+
     /// The count the running collection is working with.
     #[inline]
     pub(crate) fn gc_refs(&self) -> u32 {
