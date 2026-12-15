@@ -6905,9 +6905,16 @@ impl ExecutingFrame<'_> {
                     if self_or_null.is_some() {
                         args[0] = self_or_null;
                     }
-                    let callable = self.pop_value();
-                    let func = callable.downcast_ref_if_exact::<PyFunction>(vm).unwrap();
-                    let result = func.invoke_exact_args_slots(args, vm)?;
+                    // The callable stays on the stack during the call: it may be a borrowed
+                    // reference to a deferred function, which the GC keeps alive only while
+                    // a stack holds it.
+                    let func: *const Py<PyFunction> = self
+                        .nth_value(0)
+                        .downcast_ref_if_exact::<PyFunction>(vm)
+                        .unwrap();
+                    // SAFETY: the stack entry keeps the function alive until it is popped below.
+                    let result = unsafe { &*func }.invoke_exact_args_slots(args, vm)?;
+                    drop(self.pop_stackref());
                     self.push_value(result);
                     Ok(None)
                 } else {
@@ -8018,9 +8025,23 @@ impl ExecutingFrame<'_> {
                 let cached_index = self.code.instructions.read_cache_u16(cache_base + 3);
                 if cached_version != 0
                     && let Some(globals) = self.globals.as_mutable()
-                    && let Some(x) =
-                        globals.get_item_by_index_and_keys_version(cached_version, cached_index)
+                    && let Some(x) = globals.get_item_or_deferred_by_index_and_keys_version(
+                        cached_version,
+                        cached_index,
+                    )
                 {
+                    let x = match x {
+                        Ok(x) => x,
+                        Err(deferred) => {
+                            // SAFETY: a deferred object is kept alive by the GC's registry
+                            // while any evaluation stack borrows it (`GcState::defer_object`).
+                            unsafe { self.push_borrowed(&*deferred) };
+                            if oparg.push_null() {
+                                self.push_value_opt(None);
+                            }
+                            return Ok(None);
+                        }
+                    };
                     let name = self.code.names[oparg.name_idx()];
                     let x = crate::lazy_import::reify_value(x, name, self.globals.as_object(), vm)?;
                     self.push_value(x);
@@ -9618,8 +9639,12 @@ impl ExecutingFrame<'_> {
         // class level lives as long as its module in practice; making it immortal takes the
         // reference counting of every call and global load of it off the shared cache line
         // (what CPython's free-threaded build gets from deferred reference counting).
-        if immortal_defs() && !self.code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
-            func_obj.make_immortal();
+        if !self.code.flags.contains(bytecode::CodeFlags::NEWLOCALS) {
+            if immortal_defs() {
+                func_obj.make_immortal();
+            } else if deferred_defs() {
+                crate::gc_state::gc_state().defer_object(&func_obj);
+            }
         }
 
         self.push_value(func_obj);
@@ -11897,7 +11922,12 @@ impl ExecutingFrame<'_> {
 
         // Pop the callable and transfer ownership to the trampoline. This one
         // reference keeps every field borrowed by the callee frame alive.
-        let callable = self.pop_value();
+        // A deferred function may stay borrowed: the GC treats the `func_obj` of every frame
+        // on a thread's chain as a root (`borrowed_on_chain`).
+        let mut callable = self.pop_stackref();
+        if !callable.as_object().is_deferred() {
+            callable.promote();
+        }
         vm.set_pending_tailcall_owner(callable);
 
         vm.set_pending_tailcall(callee_iframe);
@@ -11959,7 +11989,7 @@ impl ExecutingFrame<'_> {
         // The function owns every field borrowed by the callee frame.
         // bound_self is owned by fastlocals; the bound-method object itself is
         // no longer needed and was dropped above, matching the recursive path.
-        vm.set_pending_tailcall_owner(bound_function);
+        vm.set_pending_tailcall_owner(PyStackRef::new_owned(bound_function));
 
         vm.set_pending_tailcall(callee_iframe);
     }
@@ -12916,6 +12946,70 @@ fn suspended_delegate<'a>(
         }
     }
     None
+}
+
+/// Whether module- and class-level functions use deferred reference counting
+/// (`RUSTPYTHON_DEFERRED_DEFS=1`, see `GcState::defer_object`).
+fn deferred_defs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rustpython_host_env::os::var_os("RUSTPYTHON_DEFERRED_DEFS").is_some_and(|v| v == "1")
+    })
+}
+
+/// Addresses that the evaluation stacks of the frames on the chain from `cur` hold as borrowed
+/// references.
+///
+/// # Safety
+/// The frames on the chain must stay alive and unchanged while this runs: the chain is the
+/// current thread's, or the world is stopped.
+unsafe fn borrowed_on_chain(mut cur: *const InterpreterFrame, out: &mut Vec<usize>) {
+    while !cur.is_null() {
+        let f = unsafe { &*cur };
+        for sr in f.localsplus.stack_as_slice().iter().flatten() {
+            if sr.is_borrowed() {
+                out.push(sr.as_object() as *const PyObject as usize);
+            }
+        }
+        // the function a tail-called frame runs may be held only by a borrowed owner
+        if !f.func_obj.is_null() {
+            out.push(f.func_obj as usize);
+        }
+        cur = f.previous.load(Relaxed) as *const InterpreterFrame;
+    }
+}
+
+/// Borrowed stack references of the current thread.
+#[allow(dead_code)]
+pub(crate) fn borrowed_stack_refs_current() -> Vec<usize> {
+    let mut out = Vec::new();
+    // SAFETY: the current thread's own chain.
+    unsafe { borrowed_on_chain(crate::vm::thread::get_current_frame(), &mut out) };
+    out
+}
+
+/// Borrowed stack references of every thread. Call only with the world stopped.
+#[cfg(all(feature = "threading", unix))]
+#[allow(
+    clippy::iter_over_hash_type,
+    reason = "the order of the threads does not matter"
+)]
+pub(crate) fn borrowed_stack_refs(vm: &VirtualMachine) -> Vec<usize> {
+    let mut out = borrowed_stack_refs_current();
+    let me = crate::stdlib::_thread::get_ident();
+    for (id, slot) in vm.state.thread_frames.lock().iter() {
+        if *id != me {
+            // SAFETY: the world is stopped, so the owning thread is parked at a safepoint
+            // with this chain alive (as in `get_all_current_frames`).
+            unsafe {
+                borrowed_on_chain(
+                    slot.top_iframe.load(Relaxed) as *const InterpreterFrame,
+                    &mut out,
+                )
+            };
+        }
+    }
+    out
 }
 
 /// Whether module- and class-level functions are made immortal (`RUSTPYTHON_IMMORTAL_DEFS=1`).

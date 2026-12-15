@@ -85,6 +85,6 @@ pub use self::ext::*;
 pub use self::payload::*;
 pub use core::SIZEOF_PYOBJECT_HEAD;
 pub(crate) use core::{
-    GC_NO_OWNER, GC_PERMANENT, GC_REACHABLE, GC_UNTRACKED, GcLink, GcOwner, WeakRefList,
+    GC_NO_OWNER, GC_PERMANENT, GC_REACHABLE, GC_UNTRACKED, GcBits, GcLink, GcOwner, WeakRefList,
 };
 pub use traverse::{MaybeTraverse, Traverse, TraverseFn};

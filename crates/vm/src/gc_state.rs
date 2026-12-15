@@ -278,6 +278,9 @@ pub struct GcState {
     retired: PyMutex<Vec<GcOwner>>,
     /// Per-thread nursery shards in front of gen0 (`RUSTPYTHON_GC_NURSERY=1`).
     nursery: [NurseryShard; NURSERY_SHARDS],
+    /// Objects under deferred reference counting, each with the one strong reference that
+    /// keeps it alive while borrowed stack references point at it (`defer_object`).
+    deferred: PyMutex<Vec<PyObjectRef>>,
 }
 
 // SAFETY: All fields are either inherently Send/Sync (atomics, RwLock, Mutex) or protected by PyMutex.
@@ -313,10 +316,25 @@ impl GcState {
             next_owner: AtomicU16::new(GC_NO_OWNER + 1),
             retired: PyMutex::new(Vec::new()),
             nursery: [const { NurseryShard::new() }; NURSERY_SHARDS],
+            deferred: PyMutex::new(Vec::new()),
         }
     }
 
     /// Move every nursery shard into gen0. Lock order: shard → gen0.
+    /// Put `obj` under deferred reference counting: a strong reference kept here lets the
+    /// interpreter push borrowed (uncounted) stack references to it, so threads that load the
+    /// same object do not all write its reference count. The GC does not count this reference
+    /// as a root unless a thread's stack borrows the object, so the object is still freed once
+    /// nothing else refers to it, at the next collection (like `Py_GIL_DISABLED`'s deferred
+    /// reference counting). Experimental (fip-beam research).
+    pub(crate) fn defer_object(&self, obj: &PyObject) {
+        if obj.is_deferred() || obj.is_immortal() {
+            return;
+        }
+        obj.set_gc_bit(crate::object::GcBits::DEFERRED);
+        self.deferred.lock().push(obj.to_owned());
+    }
+
     fn flush_nursery(&self) {
         if !nursery_enabled() {
             return;
@@ -721,6 +739,14 @@ impl GcState {
         // Exact atomic tuples cannot participate in cycles. Pin them until
         // their lists can be updated outside the generation read locks, and
         // do not drop these pins until the world has restarted.
+        // Deferred objects: the registry's reference is not a root, unless some thread's
+        // evaluation stack borrows the object (the world is stopped, so stacks are quiescent).
+        let deferred_on = !self.deferred.lock().is_empty();
+        let borrowed: GcSet<usize> = if deferred_on {
+            deferred_borrowed_refs().into_iter().collect()
+        } else {
+            GcSet::default()
+        };
         let mut atomic_tuples = Vec::new();
         for gen_list in &gen_locks {
             for obj in gen_list.iter() {
@@ -743,7 +769,12 @@ impl GcState {
                         }
                         continue;
                     }
-                    obj.start_gc_refs(strong_count);
+                    let bias = usize::from(
+                        deferred_on
+                            && obj.is_deferred()
+                            && !borrowed.contains(&(obj as *const PyObject as usize)),
+                    );
+                    obj.start_gc_refs(strong_count - bias);
                     candidate_ptrs.push(GcPtr(NonNull::from(obj)));
                 }
             }
@@ -939,6 +970,19 @@ impl GcState {
                 obj.try_to_owned()
             })
             .collect();
+
+        // An unreachable deferred object leaves the registry (the reference dropped here is
+        // not the last: `unreachable_refs` pins it) and is collected like any other.
+        if deferred_on && !unreachable.is_empty() {
+            let dead: GcSet<usize> = unreachable.iter().map(|p| p.0.as_ptr() as usize).collect();
+            self.deferred.lock().retain(|o| {
+                let gone = dead.contains(&(o.as_object() as *const PyObject as usize));
+                if gone {
+                    o.clear_deferred();
+                }
+                !gone
+            });
+        }
 
         // The pointer-reading phases are done: strong references now pin every
         // survivor and unreachable object, so the remaining phases can run with
@@ -1640,6 +1684,19 @@ pub(crate) unsafe fn track_new_pair(obj: NonNull<PyObject>, frame: NonNull<PyObj
 /// that goes with that. The counts here, and so `gc.get_count()` and
 /// `gc.get_freeze_count()`, stay process-wide: they measure how full these
 /// lists are.
+/// Addresses that some thread's evaluation stack holds as borrowed references.
+fn deferred_borrowed_refs() -> Vec<usize> {
+    #[cfg(all(feature = "threading", unix))]
+    {
+        crate::vm::thread::try_with_current_vm(crate::frame::borrowed_stack_refs)
+            .unwrap_or_default()
+    }
+    #[cfg(not(all(feature = "threading", unix)))]
+    {
+        crate::frame::borrowed_stack_refs_current()
+    }
+}
+
 pub fn gc_state() -> &'static GcState {
     rustpython_common::static_cell! {
         static GC_STATE: GcState;

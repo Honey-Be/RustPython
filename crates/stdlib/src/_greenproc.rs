@@ -317,6 +317,8 @@ mod _greenproc {
         /// The pid whose mailbox lists this process as a suspended sender (UNBOUND if none).
         /// A sender waits on one mailbox at a time, so this replaces a scan of the waiter list.
         waiting_on: AtomicUsize,
+        /// end of its last slice, ns since `Sys::epoch` (0: never ran, or dead); `steal_hot`
+        ran_at: AtomicU64,
     }
 
     struct RunQInner {
@@ -348,6 +350,7 @@ mod _greenproc {
         awaits: AtomicU64,
         becomes: AtomicU64,
         reused: AtomicU64,
+        steals: AtomicU64,
         settled: AtomicU64,
         batched: AtomicU64,
         pushes: AtomicU64,
@@ -364,6 +367,10 @@ mod _greenproc {
         heaps: bool,
         /// own heap only from this many slices on (`heap_after`)
         heap_after: u32,
+        /// do not steal a process that ran less than this many ns ago (its cache is still warm
+        /// on the worker it ran on); 0 disables (`steal_hot`, given in µs)
+        steal_hot: u64,
+        epoch: Instant,
         /// give the heap back (and become unbound) whenever the process waits for a message
         release_on_wait: bool,
         /// unbind the sender's locals that name a moved message (`unbind=True`)
@@ -418,6 +425,7 @@ mod _greenproc {
                 home: AtomicUsize::new(UNBOUND),
                 mcount: AtomicUsize::new(0),
                 waiting_on: AtomicUsize::new(UNBOUND),
+                ran_at: AtomicU64::new(0),
             });
             let mut procs = self.procs.write();
             procs.push(p);
@@ -484,13 +492,17 @@ mod _greenproc {
                     continue;
                 }
                 let procs = self.procs.read();
+                let now = self.now();
                 let mut q = rq.q.lock();
-                if let Some(i) =
-                    q.q.iter()
-                        .rposition(|&pid| procs[pid].home.load(Acquire) == UNBOUND)
-                {
+                if let Some(i) = q.q.iter().rposition(|&pid| {
+                    let pp = &procs[pid];
+                    pp.home.load(Acquire) == UNBOUND
+                        && (self.steal_hot == 0
+                            || now.saturating_sub(pp.ran_at.load(Relaxed)) >= self.steal_hot)
+                }) {
                     let pid = q.q.remove(i).unwrap();
                     rq.len.store(q.len(), Release);
+                    self.stats.steals.fetch_add(1, Relaxed);
                     return Some(pid);
                 }
             }
@@ -713,6 +725,14 @@ mod _greenproc {
             Ok(new)
         }
 
+        /// ns since `epoch`, never 0 (0 marks "not hot")
+        fn now(&self) -> u64 {
+            if self.steal_hot == 0 {
+                return 0;
+            }
+            u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX) | 1
+        }
+
         fn die(&self, p: &Proc, body: &mut Body) {
             body.alive = false;
             body.r#gen = None;
@@ -753,6 +773,11 @@ mod _greenproc {
                     heap_release(core::mem::replace(&mut body.heap, fb::Heap::NULL));
                     p.home.store(UNBOUND, Release);
                 }
+            }
+            if self.steal_hot > 0 {
+                // a dead process's warm cache is of no use to anyone
+                p.ran_at
+                    .store(if body.alive { self.now() } else { 0 }, Relaxed);
             }
             drop(body);
             if self.batch {
@@ -1302,7 +1327,7 @@ mod _greenproc {
     }
 
     /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True,
-    ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True) -> (result, stats)
+    ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True, steal_hot=0) -> (result, stats)
     #[pyfunction]
     fn run(mut fa: FuncArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let kw_usize = |fa: &mut FuncArgs, k: &str, d: usize| -> PyResult<usize> {
@@ -1320,6 +1345,10 @@ mod _greenproc {
             None => 4,
         };
         let batch = kw_bool(&mut fa, "batch")?;
+        let steal_hot_us: u64 = match fa.take_keyword("steal_hot") {
+            Some(v) => v.try_to_value(vm)?,
+            None => 0,
+        };
         // Unbinding the sender's locals at run time and clearing them at their last use at compile
         // time (RUSTPYTHON_LAST_USE=1) are alternatives: code compiled with the latter may assume
         // that a local it reads is still bound, so unbinding is off by default there.
@@ -1390,6 +1419,8 @@ mod _greenproc {
             mode,
             heaps: heaps && fb::ENABLED,
             heap_after,
+            steal_hot: steal_hot_us.saturating_mul(1000),
+            epoch: Instant::now(),
             release_on_wait,
             unbind,
             reuse,
@@ -1457,6 +1488,7 @@ mod _greenproc {
             ("awaits", s.awaits.load(Relaxed)),
             ("becomes", s.becomes.load(Relaxed)),
             ("reused", s.reused.load(Relaxed)),
+            ("steals", s.steals.load(Relaxed)),
             ("settled", s.settled.load(Relaxed)),
             ("batched_frees", s.batched.load(Relaxed)),
             ("batch_pushes", s.pushes.load(Relaxed)),

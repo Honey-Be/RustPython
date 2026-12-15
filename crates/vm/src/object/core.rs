@@ -2094,6 +2094,20 @@ impl PyObject {
         self.0.gc_bits.fetch_or(bit.bits(), Ordering::Relaxed);
     }
 
+    /// Deferred reference counting (see `GcState::defer_object`): the interpreter may hold
+    /// this object through borrowed stack references, and the GC frees it.
+    #[inline]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.0.gc_bits.load(Ordering::Relaxed) & GcBits::DEFERRED.bits() != 0
+    }
+
+    #[inline]
+    pub(crate) fn clear_deferred(&self) {
+        self.0
+            .gc_bits
+            .fetch_and(!GcBits::DEFERRED.bits(), Ordering::Relaxed);
+    }
+
     /// Get the GC generation index for this object.
     #[inline]
     pub(crate) fn gc_generation(&self) -> u8 {

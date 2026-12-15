@@ -49,6 +49,63 @@ pub(crate) struct Dict<T = PyObjectRef> {
     /// entry layout is exactly the one the stamp was issued for, so entry
     /// indexes cached against a stamp stay valid wherever the stamp matches.
     keys_version: AtomicU32,
+    /// Reader bias for `get_index_if_keys_version` (see [`bravo`]): bit 0 set = readers on
+    /// that path may skip the lock; the other bits count the slow reads left before the
+    /// bias may be turned on again after a writer revoked it.
+    #[cfg_attr(not(feature = "threading"), allow(dead_code))]
+    bias: AtomicU32,
+}
+
+/// Reader-biased locking (BRAVO, USENIX ATC 2019) for dictionaries read
+/// through cached global lookups. A read-locked `RwLock` still writes the lock word, so
+/// threads that read the same module globals contend on one cache line. A biased reader
+/// instead publishes the dictionary's address in a slot that belongs to its own thread and
+/// reads without the lock; a writer turns the bias off and waits until no slot holds the
+/// dictionary. Experimental (fip-beam research), on with `RUSTPYTHON_DICT_BRAVO=1`.
+#[cfg(feature = "threading")]
+mod bravo {
+    use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::OnceLock;
+
+    /// slots per thread band; a thread uses the slot that the dictionary address picks
+    const BAND: usize = 8;
+    const BANDS: usize = 128;
+
+    #[repr(align(64))]
+    pub(super) struct Slot(pub(super) AtomicUsize);
+
+    pub(super) static SLOTS: [Slot; BAND * BANDS] =
+        [const { Slot(AtomicUsize::new(0)) }; BAND * BANDS];
+    static NEXT_BAND: AtomicUsize = AtomicUsize::new(0);
+    std::thread_local! {
+        static MY_BAND: usize = NEXT_BAND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % BANDS;
+    }
+
+    /// slow reads to wait after a revocation before the bias may come back
+    pub(super) const COOLDOWN: u32 = 1 << 12;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            rustpython_host_env::os::var_os("RUSTPYTHON_DICT_BRAVO").is_some_and(|v| v == "1")
+        })
+    }
+
+    pub(super) fn slot_for(addr: usize) -> &'static AtomicUsize {
+        let band = MY_BAND.with(|b| *b);
+        let h = (addr >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61; // 0..8
+        &SLOTS[band * BAND + h].0
+    }
+
+    /// Wait until no thread's slot holds `addr`. Called by a writer that has turned the bias
+    /// off while holding the write lock, so no new biased reader of `addr` can start.
+    pub(super) fn revoke(addr: usize) {
+        for s in &SLOTS {
+            while s.0.load(SeqCst) == addr {
+                core::hint::spin_loop();
+            }
+        }
+    }
 }
 
 /// Source of keys-version stamps. Allocated globally so a shape stamp and a
@@ -233,6 +290,7 @@ impl<T: Clone> Clone for Dict<T> {
         Self {
             inner: PyRwLock::new(inner),
             keys_version: AtomicU32::new(0),
+            bias: AtomicU32::new(0),
         }
     }
 }
@@ -248,6 +306,7 @@ impl<T> Default for Dict<T> {
                 entries: Vec::new(),
             }),
             keys_version: AtomicU32::new(0),
+            bias: AtomicU32::new(0),
         }
     }
 }
@@ -559,7 +618,16 @@ impl<T: Clone> Dict<T> {
     }
 
     fn write(&self) -> PyRwLockWriteGuard<'_, DictInner<T>> {
-        self.inner.write()
+        let guard = self.inner.write();
+        #[cfg(feature = "threading")]
+        if self.bias.load(Relaxed) & 1 != 0 {
+            // SeqCst pairs with the reader's slot publication and bias check (Dekker): either
+            // the reader sees the bias off, or this scan sees its slot and waits for it.
+            self.bias
+                .store(bravo::COOLDOWN << 1, core::sync::atomic::Ordering::SeqCst);
+            bravo::revoke(self as *const Self as usize);
+        }
+        guard
     }
 
     /// Reserve space for known keys without changing an existing key layout.
@@ -752,7 +820,57 @@ impl<T: Clone> Dict<T> {
     /// so the entry index and value are observed from the same key-set state.
     #[inline]
     pub(crate) fn get_index_if_keys_version(&self, version: u32, index: usize) -> Option<T> {
+        self.get_index_if_keys_version_map(version, index, T::clone)
+    }
+
+    /// [`Self::get_index_if_keys_version`] that hands the entry's value to `f` instead of
+    /// cloning it (`f` runs while the entry cannot change).
+    #[inline]
+    pub(crate) fn get_index_if_keys_version_map<R>(
+        &self,
+        version: u32,
+        index: usize,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        #[cfg(feature = "threading")]
+        if self.bias.load(Relaxed) != 0 && bravo::enabled() {
+            use core::sync::atomic::Ordering::SeqCst;
+            let addr = self as *const Self as usize;
+            let slot = bravo::slot_for(addr);
+            if self.bias.load(Relaxed) & 1 != 0
+                && slot.compare_exchange(0, addr, SeqCst, Relaxed).is_ok()
+            {
+                if self.bias.load(SeqCst) & 1 != 0 {
+                    // SAFETY: a writer turns the bias off and waits for this slot to clear
+                    // before it changes `inner`, and the bias is only turned on under the read
+                    // lock, so no writer is active while the slot holds this dictionary.
+                    let inner = unsafe { &*self.inner.data_ptr() };
+                    let r = if self.keys_version.load(Acquire) != version {
+                        None
+                    } else {
+                        inner
+                            .entries
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(|entry| f(&entry.value))
+                    };
+                    slot.store(0, Release);
+                    return r;
+                }
+                slot.store(0, Release);
+            }
+        }
         let inner = self.read();
+        #[cfg(feature = "threading")]
+        if bravo::enabled() {
+            // under the read lock, so no writer can be between its bias check and its change
+            let b = self.bias.load(Relaxed);
+            if b & 1 == 0 {
+                let left = b >> 1;
+                self.bias
+                    .store(if left <= 1 { 1 } else { (left - 1) << 1 }, Relaxed);
+            }
+        }
         if self.keys_version.load(Acquire) != version {
             return None;
         }
@@ -760,7 +878,7 @@ impl<T: Clone> Dict<T> {
             .entries
             .get(index)
             .and_then(Option::as_ref)
-            .map(|entry| entry.value.clone())
+            .map(|entry| f(&entry.value))
     }
 
     fn _get_inner<K: DictKey + ?Sized>(

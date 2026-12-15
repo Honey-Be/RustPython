@@ -146,7 +146,7 @@ pub struct VirtualMachine {
     /// Set by the exact-call handlers and moved into the trampoline's
     /// `SuspendedFrame`. Uses UnsafeCell because the VM is per-thread and this
     /// field is only accessed on the owning thread.
-    pending_tailcall_owner: core::cell::UnsafeCell<Option<PyObjectRef>>,
+    pending_tailcall_owner: core::cell::UnsafeCell<Option<crate::PyStackRef>>,
     /// Side channel for GenResume, the counterpart of `pending_tailcall_*`:
     /// the bytecode loop parks the generator to resume, the value to send it
     /// and what to do with its outcome here before returning
@@ -1210,7 +1210,7 @@ struct SuspendedFrame {
     /// callee's TailCall is consumed.
     /// Dropped as soon as this SuspendedFrame is popped — the callee has
     /// returned or raised and its frame is already released by then.
-    callee_owner: Option<PyObjectRef>,
+    callee_owner: Option<crate::PyStackRef>,
     /// What this frame does with the outcome of the frame it entered.
     /// `GenCont::NONE` for an ordinary call, whose return value is simply
     /// pushed.
@@ -2021,7 +2021,7 @@ impl VirtualMachine {
 
     /// Store the function that owns the fields borrowed by the pending callee.
     #[inline(always)]
-    pub(crate) fn set_pending_tailcall_owner(&self, owner: PyObjectRef) {
+    pub(crate) fn set_pending_tailcall_owner(&self, owner: crate::PyStackRef) {
         let slot = unsafe { &mut *self.pending_tailcall_owner.get() };
         debug_assert!(slot.is_none(), "pending TailCall owner was not consumed");
         *slot = Some(owner);
@@ -2029,7 +2029,7 @@ impl VirtualMachine {
 
     /// Take the pending callee owner, resetting the side channel.
     #[inline(always)]
-    fn take_pending_tailcall_owner(&self) -> PyObjectRef {
+    fn take_pending_tailcall_owner(&self) -> crate::PyStackRef {
         unsafe { &mut *self.pending_tailcall_owner.get() }
             .take()
             .expect("TailCall without pending owner")

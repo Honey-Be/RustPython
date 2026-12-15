@@ -1259,6 +1259,27 @@ impl Py<PyDict> {
             .get_index_if_keys_version(u32::from(version), usize::from(index))
     }
 
+    /// [`Self::get_item_by_index_and_keys_version`] that borrows a deferred object instead of
+    /// taking a reference to it (`Err` is the borrowed object; see `GcState::defer_object`).
+    #[inline]
+    pub(crate) fn get_item_or_deferred_by_index_and_keys_version(
+        &self,
+        version: u16,
+        index: u16,
+    ) -> Option<Result<PyObjectRef, *const PyObject>> {
+        self.entries.get_index_if_keys_version_map(
+            u32::from(version),
+            usize::from(index),
+            |v: &PyObjectRef| {
+                if v.is_deferred() {
+                    Err(v.as_object() as *const PyObject)
+                } else {
+                    Ok(v.clone())
+                }
+            },
+        )
+    }
+
     /// Lookup trying a cached entry index hint first.
     ///
     /// When the hint misses but the key is present, also returns a refreshed
