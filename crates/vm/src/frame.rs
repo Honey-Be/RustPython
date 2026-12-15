@@ -8042,6 +8042,7 @@ impl ExecutingFrame<'_> {
                             return Ok(None);
                         }
                     };
+                    defer_loaded_value(&x, vm);
                     let name = self.code.names[oparg.name_idx()];
                     let x = crate::lazy_import::reify_value(x, name, self.globals.as_object(), vm)?;
                     self.push_value(x);
@@ -8070,9 +8071,23 @@ impl ExecutingFrame<'_> {
                     && let Ok(current_globals_ver) = u16::try_from(globals.keys_version())
                     && cached_globals_ver == current_globals_ver
                     && let Some(builtins_dict) = self.builtins.downcast_ref_if_exact::<PyDict>(vm)
-                    && let Some(x) = builtins_dict
-                        .get_item_by_index_and_keys_version(cached_builtins_ver, cached_index)
+                    && let Some(x) = builtins_dict.get_item_or_deferred_by_index_and_keys_version(
+                        cached_builtins_ver,
+                        cached_index,
+                    )
                 {
+                    let x = match x {
+                        Ok(x) => x,
+                        Err(deferred) => {
+                            // SAFETY: as in LoadGlobalModule.
+                            unsafe { self.push_borrowed(&*deferred) };
+                            if oparg.push_null() {
+                                self.push_value_opt(None);
+                            }
+                            return Ok(None);
+                        }
+                    };
+                    defer_loaded_value(&x, vm);
                     let name = self.code.names[oparg.name_idx()];
                     let x = crate::lazy_import::reify_value(x, name, self.builtins, vm)?;
                     self.push_value(x);
@@ -9643,7 +9658,7 @@ impl ExecutingFrame<'_> {
             if immortal_defs() {
                 func_obj.make_immortal();
             } else if deferred_defs() {
-                crate::gc_state::gc_state().defer_object(&func_obj);
+                let _ = crate::gc_state::gc_state().defer_object(&func_obj);
             }
         }
 
@@ -12957,15 +12972,64 @@ fn deferred_defs() -> bool {
     })
 }
 
+/// Whether values read through cached global loads (ints, floats, strings, bytes, functions
+/// and builtin functions) are put under deferred reference counting on their first load
+/// (`RUSTPYTHON_DEFERRED_VALUES=1`).
+fn deferred_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rustpython_host_env::os::var_os("RUSTPYTHON_DEFERRED_VALUES").is_some_and(|v| v == "1")
+    })
+}
+
+/// Put a value just read by a cached global load under deferred reference counting, so that
+/// the next loads borrow it. Only kinds that have no finalizer, for which a later free is
+/// not observable except through `sys.getrefcount`, weak references and memory use.
+#[inline]
+fn defer_loaded_value(x: &PyObject, vm: &VirtualMachine) {
+    if !deferred_values() || x.is_immortal() {
+        return;
+    }
+    let t = &vm.ctx.types;
+    let cls = x.class();
+    if (cls.is(t.int_type)
+        || cls.is(t.float_type)
+        || cls.is(t.str_type)
+        || cls.is(t.bytes_type)
+        || cls.is(t.function_type)
+        || cls.is(t.builtin_function_or_method_type))
+        && crate::gc_state::gc_state().defer_object(x)
+    {
+        vm.state.gc.request_collection();
+    }
+}
+
 /// Addresses that the evaluation stacks of the frames on the chain from `cur` hold as borrowed
 /// references.
 ///
 /// # Safety
 /// The frames on the chain must stay alive and unchanged while this runs: the chain is the
 /// current thread's, or the world is stopped.
-unsafe fn borrowed_on_chain(mut cur: *const InterpreterFrame, out: &mut Vec<usize>) {
+///
+/// Returns false if a frame below the top is suspended inside an instruction other than a
+/// call: such an instruction may hold operands it popped as borrowed references in Rust
+/// locals while the code it called runs, out of sight of this scan. (Call instructions turn
+/// what they pop into owned references, or leave the callable on the stack.)
+unsafe fn borrowed_on_chain(mut cur: *const InterpreterFrame, out: &mut Vec<usize>) -> bool {
+    let mut complete = true;
+    let mut top = true;
     while !cur.is_null() {
         let f = unsafe { &*cur };
+        if !top {
+            let at = (f.lasti.load(Relaxed) as usize).wrapping_sub(1);
+            let in_call = f
+                .code()
+                .instructions
+                .get(at)
+                .is_some_and(|u| format!("{:?}", u.op).starts_with("Call"));
+            complete &= in_call;
+        }
+        top = false;
         for sr in f.localsplus.stack_as_slice().iter().flatten() {
             if sr.is_borrowed() {
                 out.push(sr.as_object() as *const PyObject as usize);
@@ -12977,15 +13041,17 @@ unsafe fn borrowed_on_chain(mut cur: *const InterpreterFrame, out: &mut Vec<usiz
         }
         cur = f.previous.load(Relaxed) as *const InterpreterFrame;
     }
+    complete
 }
 
-/// Borrowed stack references of the current thread.
+/// Borrowed stack references of the current thread, and whether the scan saw all of them
+/// (see [`borrowed_on_chain`]).
 #[allow(dead_code)]
-pub(crate) fn borrowed_stack_refs_current() -> Vec<usize> {
+pub(crate) fn borrowed_stack_refs_current() -> (Vec<usize>, bool) {
     let mut out = Vec::new();
     // SAFETY: the current thread's own chain.
-    unsafe { borrowed_on_chain(crate::vm::thread::get_current_frame(), &mut out) };
-    out
+    let complete = unsafe { borrowed_on_chain(crate::vm::thread::get_current_frame(), &mut out) };
+    (out, complete)
 }
 
 /// Borrowed stack references of every thread. Call only with the world stopped.
@@ -12994,14 +13060,14 @@ pub(crate) fn borrowed_stack_refs_current() -> Vec<usize> {
     clippy::iter_over_hash_type,
     reason = "the order of the threads does not matter"
 )]
-pub(crate) fn borrowed_stack_refs(vm: &VirtualMachine) -> Vec<usize> {
-    let mut out = borrowed_stack_refs_current();
+pub(crate) fn borrowed_stack_refs(vm: &VirtualMachine) -> (Vec<usize>, bool) {
+    let (mut out, mut complete) = borrowed_stack_refs_current();
     let me = crate::stdlib::_thread::get_ident();
     for (id, slot) in vm.state.thread_frames.lock().iter() {
         if *id != me {
             // SAFETY: the world is stopped, so the owning thread is parked at a safepoint
             // with this chain alive (as in `get_all_current_frames`).
-            unsafe {
+            complete &= unsafe {
                 borrowed_on_chain(
                     slot.top_iframe.load(Relaxed) as *const InterpreterFrame,
                     &mut out,
@@ -13009,7 +13075,7 @@ pub(crate) fn borrowed_stack_refs(vm: &VirtualMachine) -> Vec<usize> {
             };
         }
     }
-    out
+    (out, complete)
 }
 
 /// Whether module- and class-level functions are made immortal (`RUSTPYTHON_IMMORTAL_DEFS=1`).

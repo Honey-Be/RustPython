@@ -1248,19 +1248,8 @@ impl Py<PyDict> {
         }
     }
 
-    /// Read a cached exact-dict entry after validating its key-layout stamp.
-    #[inline]
-    pub(crate) fn get_item_by_index_and_keys_version(
-        &self,
-        version: u16,
-        index: u16,
-    ) -> Option<PyObjectRef> {
-        self.entries
-            .get_index_if_keys_version(u32::from(version), usize::from(index))
-    }
-
-    /// [`Self::get_item_by_index_and_keys_version`] that borrows a deferred object instead of
-    /// taking a reference to it (`Err` is the borrowed object; see `GcState::defer_object`).
+    /// Read a cached exact-dict entry after validating its key-layout stamp, borrowing a deferred
+    /// object instead of taking a reference to it (`Err` is the borrowed object; see `GcState::defer_object`).
     #[inline]
     pub(crate) fn get_item_or_deferred_by_index_and_keys_version(
         &self,

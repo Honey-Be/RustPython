@@ -818,13 +818,7 @@ impl<T: Clone> Dict<T> {
     /// Read an entry directly when a cached keys-version still describes the
     /// dictionary layout. The version is rechecked while holding the read lock
     /// so the entry index and value are observed from the same key-set state.
-    #[inline]
-    pub(crate) fn get_index_if_keys_version(&self, version: u32, index: usize) -> Option<T> {
-        self.get_index_if_keys_version_map(version, index, T::clone)
-    }
-
-    /// [`Self::get_index_if_keys_version`] that hands the entry's value to `f` instead of
-    /// cloning it (`f` runs while the entry cannot change).
+    /// Hands the entry's value to `f` (which runs while the entry cannot change).
     #[inline]
     pub(crate) fn get_index_if_keys_version_map<R>(
         &self,

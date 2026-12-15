@@ -281,6 +281,15 @@ pub struct GcState {
     /// Objects under deferred reference counting, each with the one strong reference that
     /// keeps it alive while borrowed stack references point at it (`defer_object`).
     deferred: PyMutex<Vec<PyObjectRef>>,
+    /// registry size after the last sweep (a collection is requested once it has grown a lot)
+    deferred_swept_at: AtomicUsize,
+    /// untracked deferred objects released by the last sweep, dropped once the world runs
+    deferred_dead: PyMutex<Vec<PyObjectRef>>,
+    /// Multiplier on the gen0 threshold for automatic collections (`RUSTPYTHON_GC_ADAPTIVE=1`):
+    /// doubled after a young collection that freed nothing, back to 1 after one that freed
+    /// something. Every collection stops the world, so one that finds only live young
+    /// objects (a program building large structures) costs every thread for nothing.
+    young_scale: AtomicU32,
 }
 
 // SAFETY: All fields are either inherently Send/Sync (atomics, RwLock, Mutex) or protected by PyMutex.
@@ -317,6 +326,9 @@ impl GcState {
             retired: PyMutex::new(Vec::new()),
             nursery: [const { NurseryShard::new() }; NURSERY_SHARDS],
             deferred: PyMutex::new(Vec::new()),
+            deferred_swept_at: AtomicUsize::new(0),
+            deferred_dead: PyMutex::new(Vec::new()),
+            young_scale: AtomicU32::new(1),
         }
     }
 
@@ -327,12 +339,16 @@ impl GcState {
     /// as a root unless a thread's stack borrows the object, so the object is still freed once
     /// nothing else refers to it, at the next collection (like `Py_GIL_DISABLED`'s deferred
     /// reference counting). Experimental (fip-beam research).
-    pub(crate) fn defer_object(&self, obj: &PyObject) {
+    /// Returns true when the registry has grown enough since the last sweep that a
+    /// collection should be requested (untracked deferred objects are only freed by one).
+    pub(crate) fn defer_object(&self, obj: &PyObject) -> bool {
         if obj.is_deferred() || obj.is_immortal() {
-            return;
+            return false;
         }
         obj.set_gc_bit(crate::object::GcBits::DEFERRED);
-        self.deferred.lock().push(obj.to_owned());
+        let mut reg = self.deferred.lock();
+        reg.push(obj.to_owned());
+        reg.len() > 2 * self.deferred_swept_at.load(Ordering::Relaxed) + 4096
     }
 
     fn flush_nursery(&self) {
@@ -596,7 +612,12 @@ impl GcState {
         // Check gen0 threshold
         let count0 = (self.counts[0].load(Ordering::Relaxed) + self.nursery_count()) as u32;
         let threshold0 = gc.generations[0].threshold();
-        if threshold0 != 0 && i64::from(count0) > i64::from(threshold0) {
+        let scaled0 = if gc_adaptive() {
+            threshold0.saturating_mul(self.young_scale.load(Ordering::Relaxed) as i32)
+        } else {
+            threshold0
+        };
+        if threshold0 != 0 && i64::from(count0) > i64::from(scaled0) {
             #[cfg(feature = "threading")]
             {
                 // Defer to the next bytecode safepoint. Collecting here would
@@ -657,6 +678,16 @@ impl GcState {
         // Drop the body's generation locks, STW guards and temporary roots
         // before Python callbacks run, but retain the collecting lock.
         let result = self.collect_locked(gc, generation);
+        drop(core::mem::take(&mut *self.deferred_dead.lock()));
+        if generation == 0 && gc_adaptive() {
+            let s = self.young_scale.load(Ordering::Relaxed);
+            let next = if result.collected == 0 {
+                (s * 2).min(YOUNG_SCALE_MAX)
+            } else {
+                1
+            };
+            self.young_scale.store(next, Ordering::Relaxed);
+        }
         after(&result);
         result
     }
@@ -741,12 +772,39 @@ impl GcState {
         // do not drop these pins until the world has restarted.
         // Deferred objects: the registry's reference is not a root, unless some thread's
         // evaluation stack borrows the object (the world is stopped, so stacks are quiescent).
-        let deferred_on = !self.deferred.lock().is_empty();
-        let borrowed: GcSet<usize> = if deferred_on {
-            deferred_borrowed_refs().into_iter().collect()
-        } else {
-            GcSet::default()
+        // If the scan cannot see every borrowed reference, every deferred object is a root
+        // this time (it is only freed later).
+        let deferred_on = {
+            let reg = self.deferred.lock();
+            !reg.is_empty()
         };
+        let (borrowed, deferred_on): (GcSet<usize>, bool) = if deferred_on {
+            let (refs, complete) = deferred_borrowed_refs();
+            (refs.into_iter().collect(), complete)
+        } else {
+            (GcSet::default(), false)
+        };
+        if deferred_on {
+            // Deferred objects the cycle collector does not track (ints, strings, ...) are
+            // freed here once the registry holds the only reference and no stack borrows them.
+            let mut reg = self.deferred.lock();
+            let mut dead = self.deferred_dead.lock();
+            let mut i = 0;
+            while i < reg.len() {
+                let o = &reg[i];
+                if !o.is_gc_tracked()
+                    && o.strong_count() == 1
+                    && !borrowed.contains(&(o.as_object() as *const PyObject as usize))
+                {
+                    let o = reg.swap_remove(i);
+                    o.clear_deferred();
+                    dead.push(o);
+                } else {
+                    i += 1;
+                }
+            }
+            self.deferred_swept_at.store(reg.len(), Ordering::Relaxed);
+        }
         let mut atomic_tuples = Vec::new();
         for gen_list in &gen_locks {
             for obj in gen_list.iter() {
@@ -1483,6 +1541,12 @@ impl GcInterpreterState {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    /// Ask for a collection at this interpreter's next safepoint.
+    pub(crate) fn request_collection(&self) {
+        #[cfg(feature = "threading")]
+        self.scheduled.store(true, Ordering::Relaxed);
+    }
+
     /// Leave requests pending while a collector is busy, without repeatedly
     /// entering the bytecode loop's slow path during its Python callbacks.
     #[cfg(feature = "threading")]
@@ -1684,12 +1748,22 @@ pub(crate) unsafe fn track_new_pair(obj: NonNull<PyObject>, frame: NonNull<PyObj
 /// that goes with that. The counts here, and so `gc.get_count()` and
 /// `gc.get_freeze_count()`, stay process-wide: they measure how full these
 /// lists are.
+const YOUNG_SCALE_MAX: u32 = 32;
+
+/// Whether the gen0 threshold adapts to unproductive young collections (`RUSTPYTHON_GC_ADAPTIVE=1`).
+fn gc_adaptive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        rustpython_host_env::os::var_os("RUSTPYTHON_GC_ADAPTIVE").is_some_and(|v| v == "1")
+    })
+}
+
 /// Addresses that some thread's evaluation stack holds as borrowed references.
-fn deferred_borrowed_refs() -> Vec<usize> {
+fn deferred_borrowed_refs() -> (Vec<usize>, bool) {
     #[cfg(all(feature = "threading", unix))]
     {
         crate::vm::thread::try_with_current_vm(crate::frame::borrowed_stack_refs)
-            .unwrap_or_default()
+            .unwrap_or((Vec::new(), false))
     }
     #[cfg(not(all(feature = "threading", unix)))]
     {
