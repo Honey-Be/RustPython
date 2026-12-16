@@ -245,12 +245,10 @@ fn my_shard() -> usize {
         .unwrap_or(0)
 }
 
-/// Whether the per-thread nursery is on (`RUSTPYTHON_GC_NURSERY=1`; read once).
+/// Whether the per-thread nursery is on (`RUSTPYTHON_GC_NURSERY`, see `crate::scaling`; read once).
 fn nursery_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        rustpython_host_env::os::var_os("RUSTPYTHON_GC_NURSERY").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| crate::scaling::enabled(crate::scaling::GC_NURSERY))
 }
 
 pub struct GcState {
@@ -276,7 +274,7 @@ pub struct GcState {
     /// collection adopts them — tags them `GC_NO_OWNER` again — as it walks,
     /// rather than leaving them for a collector that will never come.
     retired: PyMutex<Vec<GcOwner>>,
-    /// Per-thread nursery shards in front of gen0 (`RUSTPYTHON_GC_NURSERY=1`).
+    /// Per-thread nursery shards in front of gen0 (`RUSTPYTHON_GC_NURSERY`).
     nursery: [NurseryShard; NURSERY_SHARDS],
     /// Objects under deferred reference counting, each with the one strong reference that
     /// keeps it alive while borrowed stack references point at it (`defer_object`).
@@ -285,7 +283,11 @@ pub struct GcState {
     deferred_swept_at: AtomicUsize,
     /// untracked deferred objects released by the last sweep, dropped once the world runs
     deferred_dead: PyMutex<Vec<PyObjectRef>>,
-    /// Multiplier on the gen0 threshold for automatic collections (`RUSTPYTHON_GC_ADAPTIVE=1`):
+    /// Set once a subinterpreter is created. The stack scan only sees the collecting
+    /// interpreter's threads, so from then on nothing new is deferred and every deferred
+    /// object stays a root (`deferred_borrowed_refs`).
+    deferred_frozen: core::sync::atomic::AtomicBool,
+    /// Multiplier on the gen0 threshold for automatic collections (`RUSTPYTHON_GC_ADAPTIVE`):
     /// doubled after a young collection that freed nothing, back to 1 after one that freed
     /// something. Every collection stops the world, so one that finds only live young
     /// objects (a program building large structures) costs every thread for nothing.
@@ -328,11 +330,11 @@ impl GcState {
             deferred: PyMutex::new(Vec::new()),
             deferred_swept_at: AtomicUsize::new(0),
             deferred_dead: PyMutex::new(Vec::new()),
+            deferred_frozen: core::sync::atomic::AtomicBool::new(false),
             young_scale: AtomicU32::new(1),
         }
     }
 
-    /// Move every nursery shard into gen0. Lock order: shard → gen0.
     /// Put `obj` under deferred reference counting: a strong reference kept here lets the
     /// interpreter push borrowed (uncounted) stack references to it, so threads that load the
     /// same object do not all write its reference count. The GC does not count this reference
@@ -342,7 +344,7 @@ impl GcState {
     /// Returns true when the registry has grown enough since the last sweep that a
     /// collection should be requested (untracked deferred objects are only freed by one).
     pub(crate) fn defer_object(&self, obj: &PyObject) -> bool {
-        if obj.is_deferred() || obj.is_immortal() {
+        if obj.is_deferred() || obj.is_immortal() || self.deferred_frozen.load(Ordering::Relaxed) {
             return false;
         }
         obj.set_gc_bit(crate::object::GcBits::DEFERRED);
@@ -351,6 +353,12 @@ impl GcState {
         reg.len() > 2 * self.deferred_swept_at.load(Ordering::Relaxed) + 4096
     }
 
+    /// A subinterpreter exists (or did): stop deferring, keep deferred objects as roots.
+    pub(crate) fn freeze_deferred(&self) {
+        self.deferred_frozen.store(true, Ordering::Relaxed);
+    }
+
+    /// Move every nursery shard into gen0. Lock order: shard → gen0.
     fn flush_nursery(&self) {
         if !nursery_enabled() {
             return;
@@ -779,8 +787,12 @@ impl GcState {
             !reg.is_empty()
         };
         let (borrowed, deferred_on): (GcSet<usize>, bool) = if deferred_on {
-            let (refs, complete) = deferred_borrowed_refs();
-            (refs.into_iter().collect(), complete)
+            if self.deferred_frozen.load(Ordering::Relaxed) {
+                (GcSet::default(), false)
+            } else {
+                let (refs, complete) = deferred_borrowed_refs();
+                (refs.into_iter().collect(), complete)
+            }
         } else {
             (GcSet::default(), false)
         };
@@ -1750,12 +1762,11 @@ pub(crate) unsafe fn track_new_pair(obj: NonNull<PyObject>, frame: NonNull<PyObj
 /// lists are.
 const YOUNG_SCALE_MAX: u32 = 32;
 
-/// Whether the gen0 threshold adapts to unproductive young collections (`RUSTPYTHON_GC_ADAPTIVE=1`).
+/// Whether the gen0 threshold adapts to unproductive young collections
+/// (`RUSTPYTHON_GC_ADAPTIVE`, see `crate::scaling`).
 fn gc_adaptive() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        rustpython_host_env::os::var_os("RUSTPYTHON_GC_ADAPTIVE").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| crate::scaling::enabled(crate::scaling::GC_ADAPTIVE))
 }
 
 /// Addresses that some thread's evaluation stack holds as borrowed references.

@@ -61,7 +61,7 @@ pub(crate) struct Dict<T = PyObjectRef> {
 /// threads that read the same module globals contend on one cache line. A biased reader
 /// instead publishes the dictionary's address in a slot that belongs to its own thread and
 /// reads without the lock; a writer turns the bias off and waits until no slot holds the
-/// dictionary. Experimental (fip-beam research), on with `RUSTPYTHON_DICT_BRAVO=1`.
+/// dictionary. Experimental (fip-beam research), switched by `RUSTPYTHON_DICT_BRAVO` (see `crate::scaling`).
 #[cfg(feature = "threading")]
 mod bravo {
     use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -86,9 +86,7 @@ mod bravo {
 
     pub(super) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            rustpython_host_env::os::var_os("RUSTPYTHON_DICT_BRAVO").is_some_and(|v| v == "1")
-        })
+        *ON.get_or_init(|| crate::scaling::enabled(crate::scaling::DICT_BRAVO))
     }
 
     pub(super) fn slot_for(addr: usize) -> &'static AtomicUsize {

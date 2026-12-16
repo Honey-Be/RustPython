@@ -13003,22 +13003,18 @@ fn suspended_delegate<'a>(
 }
 
 /// Whether module- and class-level functions use deferred reference counting
-/// (`RUSTPYTHON_DEFERRED_DEFS=1`, see `GcState::defer_object`).
+/// (`RUSTPYTHON_DEFERRED_DEFS`, see `crate::scaling` and `GcState::defer_object`).
 fn deferred_defs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        rustpython_host_env::os::var_os("RUSTPYTHON_DEFERRED_DEFS").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| crate::scaling::enabled(crate::scaling::DEFERRED_DEFS))
 }
 
 /// Whether values read through cached global loads (ints, floats, strings, bytes, functions
 /// and builtin functions) are put under deferred reference counting on their first load
-/// (`RUSTPYTHON_DEFERRED_VALUES=1`).
+/// (`RUSTPYTHON_DEFERRED_VALUES`, see `crate::scaling`).
 fn deferred_values() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        rustpython_host_env::os::var_os("RUSTPYTHON_DEFERRED_VALUES").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| crate::scaling::enabled(crate::scaling::DEFERRED_VALUES))
 }
 
 /// Put a value just read by a cached global load under deferred reference counting, so that
@@ -13061,12 +13057,12 @@ unsafe fn borrowed_on_chain(mut cur: *const InterpreterFrame, out: &mut Vec<usiz
         let f = unsafe { &*cur };
         if !top {
             let at = (f.lasti.load(Relaxed) as usize).wrapping_sub(1);
-            let in_call = f
-                .code()
-                .instructions
-                .get(at)
-                .is_some_and(|u| format!("{:?}", u.op).starts_with("Call"));
-            complete &= in_call;
+            complete &= instruction_at(&f.code().instructions, at).is_some_and(|op| {
+                // a specialized call can leave `lasti` past its inline caches
+                let name = format!("{:?}", op.deoptimize());
+                (name.starts_with("Call") || name.starts_with("InstrumentedCall"))
+                    && !name.starts_with("CallIntrinsic")
+            });
         }
         top = false;
         for sr in f.localsplus.stack_as_slice().iter().flatten() {
@@ -13081,6 +13077,19 @@ unsafe fn borrowed_on_chain(mut cur: *const InterpreterFrame, out: &mut Vec<usiz
         cur = f.previous.load(Relaxed) as *const InterpreterFrame;
     }
     complete
+}
+
+/// The instruction whose code units (opcode and inline caches) include unit `at`.
+fn instruction_at(units: &[bytecode::CodeUnit], at: usize) -> Option<bytecode::Instruction> {
+    let mut i = 0;
+    while let Some(u) = units.get(i) {
+        let next = i + 1 + u.op.cache_entries();
+        if at < next {
+            return Some(u.op);
+        }
+        i = next;
+    }
+    None
 }
 
 /// Borrowed stack references of the current thread, and whether the scan saw all of them

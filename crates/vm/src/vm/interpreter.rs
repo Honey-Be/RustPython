@@ -287,6 +287,8 @@ fn create_subinterpreter_from_parent(
     whence: InterpreterWhence,
 ) -> Result<Interpreter, &'static str> {
     config.check()?;
+    // Deferred reference counting (fip-beam) scans only the collecting interpreter's stacks.
+    crate::gc_state::gc_state().freeze_deferred();
     // Suspend the caller's current VM attachment (if any) for the duration
     // of subinterpreter initialization. Nested bootstrap would otherwise
     // swap `CURRENT_THREAD_SLOT` to the new interpreter while leaving the

@@ -1464,9 +1464,25 @@ mod _greenproc {
         false
     }
 
+    /// scaling() -> {feature: on} for the interpreter's multi-thread scaling features: each is
+    /// switched by RUSTPYTHON_<FEATURE>=1/0, else by RUSTPYTHON_SCALING=1/0, else on in this build
+    /// only if it was built with the `fipbeam` feature.
+    #[pyfunction]
+    fn scaling(vm: &VirtualMachine) -> PyResult<crate::vm::builtins::PyDictRef> {
+        let d = vm.ctx.new_dict();
+        for name in crate::vm::scaling::ALL {
+            d.set_item(
+                name.to_lowercase().as_str(),
+                vm.ctx.new_bool(crate::vm::scaling::enabled(name)).into(),
+                vm,
+            )?;
+        }
+        Ok(d)
+    }
+
     /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True,
     ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True, steal_hot=0,
-    ///     place="waker", spread=1, steal_min=0, steal_per="slice") -> (result, stats)
+    ///     place="balance", spread=1, steal_min=30, steal_per="message") -> (result, stats)
     ///
     /// Placement: `place` puts a woken process on the waker's worker ("waker"), on the worker
     /// it last ran on ("last"), or on the waker's worker only when that worker woke it last
@@ -1474,7 +1490,8 @@ mod _greenproc {
     /// idle ("balance"; never for a process `steal_min` keeps in place). `spread` is the run-queue length below which nobody steals from
     /// it. `steal_min` (µs) leaves on its worker any process whose slices, or those of
     /// earlier processes running the same code, took less on average (or were never measured);
-    /// with `steal_per="message"`, less per message sent or received in the slice.
+    /// with `steal_per="message"`, less per message sent or received (or process spawned) in the
+    /// slice. steal_min=0 with place="waker" is the scheduler before these options (Go-style).
     #[pyfunction]
     fn run(mut fa: FuncArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let kw_usize = |fa: &mut FuncArgs, k: &str, d: usize| -> PyResult<usize> {
@@ -1498,16 +1515,16 @@ mod _greenproc {
             .transpose()?
             .as_deref()
         {
-            None | Some("waker") => 0u8,
+            Some("waker") => 0u8,
             Some("last") => 1,
             Some("auto") => 2,
-            Some("balance") => 3,
+            None | Some("balance") => 3,
             Some(_) => return Err(vm.new_value_error("place must be waker, last, auto or balance")),
         };
         let spread = kw_usize(&mut fa, "spread", 1)?.max(1);
         let steal_min_us: f64 = match fa.take_keyword("steal_min") {
             Some(v) => v.number().try_float(vm)?.to_f64(),
-            None => 0.0,
+            None => 30.0,
         };
         let steal_per_msg = match fa
             .take_keyword("steal_per")
@@ -1515,8 +1532,8 @@ mod _greenproc {
             .transpose()?
             .as_deref()
         {
-            None | Some("slice") => false,
-            Some("message") => true,
+            Some("slice") => false,
+            None | Some("message") => true,
             Some(_) => return Err(vm.new_value_error("steal_per must be slice or message")),
         };
         let steal_hot_us: u64 = match fa.take_keyword("steal_hot") {

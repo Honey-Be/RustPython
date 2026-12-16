@@ -35,7 +35,7 @@ tkinter = ["rustpython-stdlib/tkinter"]
 ucd_3_2_0 = ["rustpython-stdlib?/ucd_3_2_0"]
 # experimental: link the Honey-Be/mimalloc fork (FIPBEAM_MIMALLOC_LIB) as the global allocator for _greenproc.
 # Build without the default `mimalloc` feature.
-fipbeam = ["dep:rustpython-fipbeam", "rustpython-fipbeam/fork", "rustpython-stdlib/fipbeam", "threading"]
+fipbeam = ["dep:rustpython-fipbeam", "rustpython-fipbeam/fork", "rustpython-stdlib/fipbeam", "threading", "rustpython-vm/scaling-default"]
 
 [build-dependencies]
 winresource = "0.1"

@@ -24,6 +24,8 @@ flame-it = ["flame", "flamer"]
 freeze-stdlib = ["encodings"]
 jit = ["rustpython-jit"]
 threading = ["rustpython-common/threading", "dep:parking_lot_core"]
+# fip-beam fork: the multi-thread scaling features (`scaling.rs`) are on unless switched off
+scaling-default = ["threading"]
 gc = []
 compiler = ["parser", "codegen", "rustpython-compiler"]
 ast = ["ruff_python_ast", "ruff_text_size"]

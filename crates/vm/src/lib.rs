@@ -95,6 +95,7 @@ pub mod py_serde;
 pub mod gc_state;
 pub use rustpython_host_env::readline;
 pub mod recursion;
+pub mod scaling;
 pub mod scope;
 pub mod sequence;
 pub mod signal;
