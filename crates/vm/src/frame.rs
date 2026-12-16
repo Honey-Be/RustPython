@@ -8020,7 +8020,8 @@ impl ExecutingFrame<'_> {
             Instruction::LoadGlobalModule => {
                 let oparg = LoadGlobal::from_u32(u32::from(arg));
                 let cache_base = self.lasti() as usize;
-                // Keep specialized opcode on guard miss (JUMP_TO_PREDICTED behavior).
+                // On a guard miss, fall back to the generic load and count the miss down
+                // toward re-specialization (JUMP_TO_PREDICTED behavior).
                 let cached_version = self.code.instructions.read_cache_u16(cache_base + 1);
                 let cached_index = self.code.instructions.read_cache_u16(cache_base + 3);
                 if cached_version != 0
@@ -8051,6 +8052,7 @@ impl ExecutingFrame<'_> {
                     }
                     return Ok(None);
                 }
+                self.load_global_miss(vm, oparg, cache_base);
                 let name = self.code.names[oparg.name_idx()];
                 let x = self.load_global_or_builtin(name, vm)?;
                 self.push_value(x);
@@ -8096,6 +8098,7 @@ impl ExecutingFrame<'_> {
                     }
                     return Ok(None);
                 }
+                self.load_global_miss(vm, oparg, cache_base);
                 let name = self.code.names[oparg.name_idx()];
                 let x = self.load_global_or_builtin(name, vm)?;
                 self.push_value(x);
@@ -12042,6 +12045,41 @@ impl ExecutingFrame<'_> {
         self.jump(jump_target);
     }
 
+    /// A specialized `LOAD_GLOBAL` whose guard failed: count the miss down from the
+    /// cooldown, and once it runs out, go back to the adaptive op and specialize again
+    /// for the dictionaries' current keys. Without this, a module that gains a global
+    /// after its code warmed up keeps every load on the generic, locked path.
+    #[cold]
+    fn load_global_miss(&mut self, vm: &VirtualMachine, oparg: LoadGlobal, cache_base: usize) {
+        let instr_idx = cache_base - 1;
+        let counter = self.code.instructions.read_adaptive_counter(cache_base);
+        if !bytecode::adaptive_counter_triggers(counter) {
+            unsafe {
+                self.code.instructions.write_adaptive_counter(
+                    cache_base,
+                    bytecode::advance_adaptive_counter(counter),
+                );
+            }
+            return;
+        }
+        let op = self.code.instructions.read_op(instr_idx);
+        if !matches!(
+            op,
+            Instruction::LoadGlobalModule | Instruction::LoadGlobalBuiltin
+        ) {
+            return;
+        }
+        // Readers of the specialized op see version 0 and miss until the new entry is
+        // complete; `specialize_load_global` writes the version last.
+        unsafe {
+            self.code.instructions.write_cache_u16(cache_base + 1, 0);
+            self.code
+                .instructions
+                .replace_op(instr_idx, op.deoptimize());
+        }
+        self.specialize_load_global(vm, oparg, instr_idx, cache_base);
+    }
+
     fn specialize_load_global(
         &mut self,
         vm: &VirtualMachine,
@@ -12072,14 +12110,15 @@ impl ExecutingFrame<'_> {
         };
 
         if let Ok(Some(globals_hint)) = globals.hint_for_key(name, vm) {
+            // the version goes last: a thread running the specialized op reads the version first
             unsafe {
                 self.code
                     .instructions
-                    .write_cache_u16(cache_base + 1, globals_version);
+                    .write_cache_u16(cache_base + 3, globals_hint);
                 self.code.instructions.write_cache_u16(cache_base + 2, 0);
                 self.code
                     .instructions
-                    .write_cache_u16(cache_base + 3, globals_hint);
+                    .write_cache_u16(cache_base + 1, globals_version);
             }
             self.specialize_at(instr_idx, cache_base, Instruction::LoadGlobalModule);
             return;
@@ -12092,13 +12131,13 @@ impl ExecutingFrame<'_> {
             unsafe {
                 self.code
                     .instructions
-                    .write_cache_u16(cache_base + 1, globals_version);
+                    .write_cache_u16(cache_base + 3, builtins_hint);
                 self.code
                     .instructions
                     .write_cache_u16(cache_base + 2, builtins_version);
                 self.code
                     .instructions
-                    .write_cache_u16(cache_base + 3, builtins_hint);
+                    .write_cache_u16(cache_base + 1, globals_version);
             }
             self.specialize_at(instr_idx, cache_base, Instruction::LoadGlobalBuiltin);
             return;

@@ -319,6 +319,14 @@ mod _greenproc {
         waiting_on: AtomicUsize,
         /// end of its last slice, ns since `Sys::epoch` (0: never ran, or dead); `steal_hot`
         ran_at: AtomicU64,
+        /// worker that ran its last slice (`place`)
+        last_worker: AtomicUsize,
+        /// worker whose message last woke it (`place="auto"`)
+        woken_from: AtomicUsize,
+        /// the generator's code object: processes running the same code cost alike
+        kind: usize,
+        /// running average of its slices in ns (0: never measured), for `steal_min`
+        cost: AtomicU64,
     }
 
     struct RunQInner {
@@ -351,6 +359,12 @@ mod _greenproc {
         becomes: AtomicU64,
         reused: AtomicU64,
         steals: AtomicU64,
+        /// idle workers woken (condvar notify)
+        wakes: AtomicU64,
+        /// times a worker went to sleep on its condvar
+        sleeps: AtomicU64,
+        /// processes scheduled onto another worker's queue
+        remote: AtomicU64,
         settled: AtomicU64,
         batched: AtomicU64,
         pushes: AtomicU64,
@@ -360,6 +374,8 @@ mod _greenproc {
         procs: RwLock<Vec<Arc<Proc>>>,
         queues: Vec<RunQ>,
         sleeping: Vec<AtomicBool>,
+        /// in `idle`: spinning or asleep, with nothing to run
+        idle: Vec<AtomicBool>,
         workers: usize,
         budget: u32,
         mailbox: usize,
@@ -371,6 +387,20 @@ mod _greenproc {
         /// on the worker it ran on); 0 disables (`steal_hot`, given in µs)
         steal_hot: u64,
         epoch: Instant,
+        /// where a woken unbound process runs: 0 the waker's worker (runnext), 1 the worker it
+        /// last ran on, 2 auto: the waker's worker if the same worker woke it last time too
+        /// (a conversation), else the worker it last ran on (many senders, one receiver)
+        place: u8,
+        /// a worker steals from, or wakes an idle worker for, a run queue only this long
+        spread: usize,
+        /// steal (or wake an idle worker for) a process only if its slices are expected to
+        /// take at least this many ns: moving a short one costs more than running it here
+        steal_min: u64,
+        /// `steal_min` compares the cost per message instead of per slice
+        steal_per_msg: bool,
+        kind_cost: Box<[AtomicU64]>,
+        /// ns each worker spent running slices (measured with `steal_min` only)
+        busy: Box<[AtomicU64]>,
         /// give the heap back (and become unbound) whenever the process waits for a message
         release_on_wait: bool,
         /// unbind the sender's locals that name a moved message (`unbind=True`)
@@ -391,6 +421,11 @@ mod _greenproc {
         static CUR_WORKER: core::cell::Cell<usize> = const { core::cell::Cell::new(UNBOUND) };
         static POOL: core::cell::RefCell<Vec<fb::Heap>> = const { core::cell::RefCell::new(Vec::new()) };
         static WORKER_HEAP: core::cell::Cell<fb::Heap> = const { core::cell::Cell::new(fb::Heap::NULL) };
+        /// messages this thread delivered or received, and processes it spawned (`steal_per="message"`)
+        static MSGS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    fn count_msg() {
+        MSGS.with(|c| c.set(c.get() + 1));
     }
     fn cur_worker() -> usize {
         CUR_WORKER.with(core::cell::Cell::get)
@@ -402,6 +437,7 @@ mod _greenproc {
         }
 
         fn new_proc(&self, r#gen: PyRef<PyGenerator>) -> usize {
+            let kind = r#gen.as_coro().code().as_object() as *const PyObject as usize;
             let p = Arc::new(Proc {
                 mbox: Mutex::new(MBox {
                     q: VecDeque::with_capacity(self.mailbox),
@@ -426,10 +462,15 @@ mod _greenproc {
                 mcount: AtomicUsize::new(0),
                 waiting_on: AtomicUsize::new(UNBOUND),
                 ran_at: AtomicU64::new(0),
+                last_worker: AtomicUsize::new(UNBOUND),
+                woken_from: AtomicUsize::new(UNBOUND),
+                kind,
+                cost: AtomicU64::new(0),
             });
             let mut procs = self.procs.write();
             procs.push(p);
             self.stats.spawned.fetch_add(1, Relaxed);
+            count_msg(); // handing work to a new process is communication too
             procs.len() - 1
         }
 
@@ -443,7 +484,31 @@ mod _greenproc {
             let (w, local) = if home != UNBOUND {
                 (home, home == me)
             } else if me != UNBOUND {
-                (me, true)
+                let last = p.last_worker.load(Relaxed);
+                let w = match self.place {
+                    _ if last == UNBOUND => me,
+                    1 => last,
+                    2 => {
+                        if p.woken_from.swap(me, Relaxed) == me {
+                            me
+                        } else {
+                            last
+                        }
+                    }
+                    // the worker it last ran on, unless that one is busy and another is idle
+                    // and the process is worth moving (Linux's wake-up idle-sibling search)
+                    3 => {
+                        if self.idle[last].load(Relaxed) || self.too_cheap(p) {
+                            last
+                        } else {
+                            (0..self.workers)
+                                .find(|&o| self.idle[o].load(Relaxed))
+                                .unwrap_or(last)
+                        }
+                    }
+                    _ => me,
+                };
+                (w, w == me)
             } else {
                 (pid % self.workers, false)
             };
@@ -462,13 +527,17 @@ mod _greenproc {
                 q.q.len()
             };
             if !local {
+                self.stats.remote.fetch_add(1, Relaxed);
                 if self.sleeping[w].load(SeqCst) {
+                    self.stats.wakes.fetch_add(1, Relaxed);
                     rq.cv.notify_one();
                 }
-            } else if qlen > 0
+            } else if qlen >= self.spread
+                && !self.too_cheap(p)
                 && let Some(o) =
                     (0..self.workers).find(|&o| o != w && self.sleeping[o].load(Relaxed))
             {
+                self.stats.wakes.fetch_add(1, Relaxed);
                 self.queues[o].cv.notify_one();
             }
         }
@@ -484,6 +553,20 @@ mod _greenproc {
             r
         }
 
+        /// Too cheap to be worth moving to another worker?
+        fn too_cheap(&self, p: &Proc) -> bool {
+            if self.steal_min == 0 {
+                return false;
+            }
+            let c = match p.cost.load(Relaxed) {
+                0 => self.kind_cost[kind_slot(p.kind)].load(Relaxed),
+                c => c,
+            };
+            // never measured, and nothing running the same code was either: it stays until
+            // its first slice shows what it costs (a long one waits one slice to spread out)
+            c < self.steal_min
+        }
+
         fn steal(&self, w: usize) -> Option<usize> {
             for k in 1..self.workers {
                 let o = (w + k) % self.workers;
@@ -491,16 +574,25 @@ mod _greenproc {
                 if rq.len.load(Acquire) == 0 {
                     continue;
                 }
+                if rq.len.load(Acquire) < self.spread {
+                    continue;
+                }
                 let procs = self.procs.read();
                 let now = self.now();
-                let mut q = rq.q.lock();
-                if let Some(i) = q.q.iter().rposition(|&pid| {
+                // a busy queue is not worth waiting for; nor is scanning all of a long one,
+                // which would hold its owner up (only the newest STEAL_SCAN are candidates)
+                let Some(mut q) = rq.q.try_lock() else {
+                    continue;
+                };
+                let lo = q.q.len().saturating_sub(STEAL_SCAN);
+                if let Some(i) = q.q.range(lo..).rposition(|&pid| {
                     let pp = &procs[pid];
                     pp.home.load(Acquire) == UNBOUND
+                        && !self.too_cheap(pp)
                         && (self.steal_hot == 0
                             || now.saturating_sub(pp.ran_at.load(Relaxed)) >= self.steal_hot)
                 }) {
-                    let pid = q.q.remove(i).unwrap();
+                    let pid = q.q.remove(lo + i).unwrap();
                     rq.len.store(q.len(), Release);
                     self.stats.steals.fetch_add(1, Relaxed);
                     return Some(pid);
@@ -529,6 +621,7 @@ mod _greenproc {
             mb.q.push_back(msg);
             p.mcount.fetch_add(1, Release);
             drop(mb);
+            count_msg();
             self.schedule(to, &p);
             Ok(())
         }
@@ -540,6 +633,7 @@ mod _greenproc {
             let mut mb = p.mbox.lock();
             let m = mb.q.pop_front();
             if m.is_some() {
+                count_msg();
                 p.mcount.fetch_sub(1, Release);
             }
             let waiter = if m.is_some() {
@@ -752,6 +846,7 @@ mod _greenproc {
             p.dirty.store(false, SeqCst);
             self.stats.slices.fetch_add(1, Relaxed);
             let mut body = p.body.lock();
+            p.last_worker.store(cur_worker(), Relaxed);
             if body.alive {
                 body.slices = body.slices.saturating_add(1);
                 // A process gets its own heap only from its `heap_after`-th slice on: a heap costs
@@ -765,7 +860,24 @@ mod _greenproc {
                     }
                 }
                 fb::set_current_heap(body.heap);
+                let t0 = (self.steal_min > 0).then(|| (Instant::now(), MSGS.with(|c| c.get())));
                 self.run_body(pid, &p, &mut body, vm);
+                if let Some((t0, m0)) = t0 {
+                    let dt = t0.elapsed().as_nanos() as u64;
+                    // per slice, or per message the slice sent or received: a process that
+                    // talks once per long stretch of work is worth moving, a chatty one is not
+                    let c = if self.steal_per_msg {
+                        dt / MSGS.with(|c| c.get()).saturating_sub(m0).max(1)
+                    } else {
+                        dt
+                    };
+                    p.cost.store(running_avg(p.cost.load(Relaxed), c), Relaxed);
+                    let k = &self.kind_cost[kind_slot(p.kind)];
+                    k.store(running_avg(k.load(Relaxed), c), Relaxed);
+                    if let Some(b) = self.busy.get(cur_worker()) {
+                        b.fetch_add(dt, Relaxed);
+                    }
+                }
                 fb::set_current_heap(fb::Heap::NULL);
                 let waiting = body.alive && body.want_recv && body.pending.is_none();
                 if waiting && self.release_on_wait && !body.heap.is_null() {
@@ -1052,6 +1164,13 @@ mod _greenproc {
         }
 
         fn idle(&self, w: usize) -> Option<usize> {
+            self.idle[w].store(true, Relaxed);
+            let r = self.idle_wait(w);
+            self.idle[w].store(false, Relaxed);
+            r
+        }
+
+        fn idle_wait(&self, w: usize) -> Option<usize> {
             for i in 0..SPIN {
                 if self.done.load(Relaxed) {
                     return None;
@@ -1102,11 +1221,30 @@ mod _greenproc {
                 }
                 let mut g = rq.q.lock();
                 if g.len() == 0 && !self.done.load(Relaxed) {
+                    self.stats.sleeps.fetch_add(1, Relaxed);
                     rq.cv.wait_for(&mut g, Duration::from_millis(1));
                 }
             };
             self.sleeping[w].store(false, SeqCst);
             r
+        }
+    }
+
+    /// Slice costs by code object (hashed; a collision only blurs the estimate), so a fresh
+    /// process is judged by what earlier processes running the same code cost.
+    const KIND_SLOTS: usize = 256;
+    /// how far from the back of a run queue a thief looks for a process it may take
+    const STEAL_SCAN: usize = 64;
+
+    fn kind_slot(kind: usize) -> usize {
+        (kind >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - 8)
+    }
+
+    fn running_avg(old: u64, new: u64) -> u64 {
+        if old == 0 {
+            new.max(1)
+        } else {
+            ((old * 3 + new) / 4).max(1)
         }
     }
 
@@ -1327,7 +1465,16 @@ mod _greenproc {
     }
 
     /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True,
-    ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True, steal_hot=0) -> (result, stats)
+    ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True, steal_hot=0,
+    ///     place="waker", spread=1, steal_min=0, steal_per="slice") -> (result, stats)
+    ///
+    /// Placement: `place` puts a woken process on the waker's worker ("waker"), on the worker
+    /// it last ran on ("last"), or on the waker's worker only when that worker woke it last
+    /// time too ("auto"), or on the worker it last ran on unless that one is busy and another
+    /// idle ("balance"; never for a process `steal_min` keeps in place). `spread` is the run-queue length below which nobody steals from
+    /// it. `steal_min` (µs) leaves on its worker any process whose slices, or those of
+    /// earlier processes running the same code, took less on average (or were never measured);
+    /// with `steal_per="message"`, less per message sent or received in the slice.
     #[pyfunction]
     fn run(mut fa: FuncArgs, vm: &VirtualMachine) -> PyResult<PyTupleRef> {
         let kw_usize = |fa: &mut FuncArgs, k: &str, d: usize| -> PyResult<usize> {
@@ -1345,6 +1492,33 @@ mod _greenproc {
             None => 4,
         };
         let batch = kw_bool(&mut fa, "batch")?;
+        let place = match fa
+            .take_keyword("place")
+            .map(|v| v.try_to_value::<String>(vm))
+            .transpose()?
+            .as_deref()
+        {
+            None | Some("waker") => 0u8,
+            Some("last") => 1,
+            Some("auto") => 2,
+            Some("balance") => 3,
+            Some(_) => return Err(vm.new_value_error("place must be waker, last, auto or balance")),
+        };
+        let spread = kw_usize(&mut fa, "spread", 1)?.max(1);
+        let steal_min_us: f64 = match fa.take_keyword("steal_min") {
+            Some(v) => v.number().try_float(vm)?.to_f64(),
+            None => 0.0,
+        };
+        let steal_per_msg = match fa
+            .take_keyword("steal_per")
+            .map(|v| v.try_to_value::<String>(vm))
+            .transpose()?
+            .as_deref()
+        {
+            None | Some("slice") => false,
+            Some("message") => true,
+            Some(_) => return Err(vm.new_value_error("steal_per must be slice or message")),
+        };
         let steal_hot_us: u64 = match fa.take_keyword("steal_hot") {
             Some(v) => v.try_to_value(vm)?,
             None => 0,
@@ -1413,6 +1587,7 @@ mod _greenproc {
                 })
                 .collect(),
             sleeping: (0..workers).map(|_| AtomicBool::new(false)).collect(),
+            idle: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             workers,
             budget: u32::try_from(budget.max(1)).unwrap_or(u32::MAX),
             mailbox: mailbox.max(1),
@@ -1420,6 +1595,12 @@ mod _greenproc {
             heaps: heaps && fb::ENABLED,
             heap_after,
             steal_hot: steal_hot_us.saturating_mul(1000),
+            place,
+            spread,
+            steal_min: (steal_min_us.max(0.0) * 1000.0) as u64,
+            steal_per_msg,
+            kind_cost: (0..KIND_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            busy: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             epoch: Instant::now(),
             release_on_wait,
             unbind,
@@ -1489,6 +1670,9 @@ mod _greenproc {
             ("becomes", s.becomes.load(Relaxed)),
             ("reused", s.reused.load(Relaxed)),
             ("steals", s.steals.load(Relaxed)),
+            ("wakes", s.wakes.load(Relaxed)),
+            ("sleeps", s.sleeps.load(Relaxed)),
+            ("remote", s.remote.load(Relaxed)),
             ("settled", s.settled.load(Relaxed)),
             ("batched_frees", s.batched.load(Relaxed)),
             ("batch_pushes", s.pushes.load(Relaxed)),
@@ -1497,6 +1681,14 @@ mod _greenproc {
             stats.set_item(k, vm.ctx.new_int(v).into(), vm)?;
         }
         stats.set_item("seconds", vm.ctx.new_float(secs).into(), vm)?;
+        if sys.steal_min > 0 {
+            let busy: Vec<PyObjectRef> = sys
+                .busy
+                .iter()
+                .map(|b| vm.ctx.new_float(b.load(Relaxed) as f64 / 1e6).into())
+                .collect();
+            stats.set_item("busy_ms", vm.ctx.new_list(busy).into(), vm)?;
+        }
         stats.set_item("fork_allocator", vm.ctx.new_bool(fb::ENABLED).into(), vm)?;
         Ok(vm
             .ctx
