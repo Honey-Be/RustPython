@@ -5063,7 +5063,18 @@ impl ExecutingFrame<'_> {
                 Ok(None)
             }
             Instruction::GetAwaitable { r#where: oparg } => {
-                let iterable = self.pop_value();
+                let mut iterable = self.pop_value();
+                // fip-beam B6-5: `await become(f, *args)` from a coroutine of `f` itself
+                // restarts this frame with the new arguments (a tail call in constant space).
+                // Otherwise it is `await f(*args)`.
+                if let Some(parts) = crate::scaling::BECOME_PARTS.get()
+                    && let Some((func, args)) = parts(&iterable)
+                {
+                    if self.restart_as(&func, args.clone(), vm) {
+                        return Ok(None);
+                    }
+                    iterable = func.call(args, vm)?;
+                }
 
                 let iter = match crate::coroutine::get_awaitable_iter(iterable.clone(), vm) {
                     Ok(iter) => iter,
@@ -8701,6 +8712,69 @@ impl ExecutingFrame<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Experimental (fip-beam B6-5): restart this coroutine frame as a new call of its own
+    /// function with `args`, for `await become(func, *args)`. The frame, its coroutine and the
+    /// coroutine's awaiter stay; only the locals and the stack are replaced, and execution goes
+    /// on from the instruction after the generator preamble, as on the first `send(None)`.
+    ///
+    /// Done only where nothing else can tell: `func` is the function this frame runs, its
+    /// parameters are exactly `args` (positional, no defaults needed), it has no cells, the
+    /// frame was never introspected, nothing traces, and no `try`, `with` or `except` block is
+    /// open (only the coroutine-wide handler covers this point). Returns whether it did.
+    fn restart_as(&mut self, func: &PyObject, args: Vec<PyObjectRef>, vm: &VirtualMachine) -> bool {
+        let code = self.code;
+        let flags = code.flags;
+        if !flags.contains(bytecode::CodeFlags::COROUTINE)
+            || !flags.contains(bytecode::CodeFlags::NEWLOCALS)
+            || flags.intersects(bytecode::CodeFlags::VARARGS | bytecode::CodeFlags::VARKEYWORDS)
+            || code.kwonlyarg_count != 0
+            || args.len() != code.arg_count as usize
+            || !code.cellvars.is_empty()
+            || !code.freevars.is_empty()
+            || vm.use_tracing.get()
+            || !self.func_obj.is_some_and(|f| f.is(func))
+            // SAFETY: the frame is executing on this thread; cold data is only read.
+            || unsafe { &*self.iframe }.cold_opt().is_some()
+        {
+            return false;
+        }
+        let table = &code.exceptiontable;
+        let here = self.lasti.load(Relaxed).saturating_sub(1);
+        if let Some(e) = bytecode::find_exception_handler(table, here) {
+            let last_target = bytecode::decode_exception_table(table)
+                .iter()
+                .map(|e| e.target)
+                .max();
+            if Some(e.target) != last_target {
+                return false;
+            }
+        }
+        let Some(start) = (0..code.instructions.len())
+            .find(|&i| matches!(code.instructions.read_op(i), Instruction::ReturnGenerator))
+        else {
+            return false;
+        };
+        // Move the old values out before dropping them: their finalizers may run code.
+        let mut old_stack = Vec::with_capacity(self.localsplus.stack_len());
+        while self.localsplus.stack_len() > 0 {
+            old_stack.push(self.pop_stackref_opt());
+        }
+        let old_locals = {
+            let slots = self.localsplus.fastlocals_mut();
+            let old: Vec<PyObjectRef> = slots.iter_mut().filter_map(Option::take).collect();
+            for (slot, arg) in slots.iter_mut().zip(args) {
+                *slot = Some(arg);
+            }
+            old
+        };
+        // the value the first `send(None)` would push, popped by the preamble's POP_TOP
+        self.push_value(vm.ctx.none());
+        self.lasti.store(start as u32 + 1, Relaxed);
+        drop(old_stack);
+        drop(old_locals);
+        true
     }
 
     /// Unwind blocks.

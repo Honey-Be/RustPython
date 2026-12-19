@@ -123,10 +123,43 @@ mod _greenproc {
     /// current generator (with every generator it delegates to) is dropped, as in an Erlang
     /// `loop(State)` tail call. The arguments stay in the process (no isolation check). A promise that the process
     /// settles on exit (`async_`) is settled by the new generator's return value.
+    ///
+    /// In a coroutine, `return await become(func, *args)` is the same tail call (fip-beam B6-5):
+    /// when `func` is the coroutine's own function and nothing else can tell, its frame restarts
+    /// with the new arguments in place, so an `async def` state machine runs in constant space;
+    /// otherwise it awaits `func(*args)`.
     #[pyfunction(name = "become")]
-    fn become_(func: PyObjectRef, args: PosArgs, vm: &VirtualMachine) -> PyTupleRef {
-        let args = vm.ctx.new_tuple(args.into_vec());
-        cmd(vm, BECOME, vec![func, args.into()])
+    fn become_(func: PyObjectRef, args: PosArgs, _vm: &VirtualMachine) -> PyBecome {
+        crate::vm::scaling::BECOME_PARTS.get_or_init(|| become_parts);
+        PyBecome {
+            func,
+            args: args.into_vec(),
+        }
+    }
+
+    fn become_parts(obj: &PyObject) -> Option<(PyObjectRef, Vec<PyObjectRef>)> {
+        obj.downcast_ref::<PyBecome>()
+            .map(|b| (b.func.clone(), b.args.clone()))
+    }
+
+    /// What `become(func, *args)` returns: a command for `yield` in a process, an awaitable
+    /// in a coroutine.
+    #[pyattr]
+    #[pyclass(name = "Become", module = "_greenproc", traverse)]
+    #[derive(Debug, PyPayload)]
+    struct PyBecome {
+        func: PyObjectRef,
+        args: Vec<PyObjectRef>,
+    }
+
+    #[pyclass]
+    impl PyBecome {
+        /// The plain await, used where the frame cannot restart in place: `func(*args)`.
+        #[pymethod]
+        fn __await__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
+            let awaitable = zelf.func.call(zelf.args.clone(), vm)?;
+            vm.call_method(&awaitable, "__await__", ())
+        }
     }
 
     /// Command: reject promise `p` with exception `exc` (`yield reject(p, exc)`).
@@ -1011,6 +1044,11 @@ mod _greenproc {
             c: PyObjectRef,
             vm: &VirtualMachine,
         ) -> PyResult<()> {
+            if let Some(b) = c.downcast_ref::<PyBecome>() {
+                let (func, args) = (b.func.clone(), b.args.clone());
+                drop(c);
+                return self.become_command(body, func, args, vm);
+            }
             let t = c
                 .downcast::<PyTuple>()
                 .map_err(|_| vm.new_type_error("a process must yield a _greenproc command"))?;
@@ -1039,33 +1077,7 @@ mod _greenproc {
                         .as_slice()
                         .to_vec();
                     drop(t);
-                    // the arguments stay in this process: nothing to isolate or copy
-                    let mut args = FuncArgs::from(args);
-                    // A tail call to the function the process is running, from its only reference
-                    // to its generator: reuse the generator and its frame, as reference-counted reuse does.
-                    if self.reuse
-                        && let Some(f) = func.downcast_ref::<PyFunction>()
-                        && let Some(g) = body.r#gen.as_ref()
-                        && g.as_object().strong_count() == 1
-                    {
-                        match f.reuse_generator_frame(g, args, vm)? {
-                            Ok(()) => {
-                                body.resume = None;
-                                self.stats.becomes.fetch_add(1, Relaxed);
-                                self.stats.reused.fetch_add(1, Relaxed);
-                                return Ok(());
-                            }
-                            Err(a) => args = a,
-                        }
-                    }
-                    let g = func
-                        .call(args, vm)?
-                        .downcast::<PyGenerator>()
-                        .map_err(|_| vm.new_type_error("become needs a generator function"))?;
-                    let old = body.r#gen.replace(g);
-                    body.resume = None;
-                    self.stats.becomes.fetch_add(1, Relaxed);
-                    drop(old); // the old frames go away (a `finally` in them runs, as on close())
+                    return self.become_command(body, func, args, vm);
                 }
                 SPAWN | ASYNC => {
                     let func = item(1)?;
@@ -1114,6 +1126,44 @@ mod _greenproc {
                 SELF => body.resume = Some(vm.ctx.new_int(pid).into()),
                 _ => return Err(vm.new_value_error("unknown _greenproc command")),
             }
+            Ok(())
+        }
+
+        /// `yield become(func, *args)`: the process continues as `func(*args)`.
+        fn become_command(
+            &self,
+            body: &mut Body,
+            func: PyObjectRef,
+            args: Vec<PyObjectRef>,
+            vm: &VirtualMachine,
+        ) -> PyResult<()> {
+            // the arguments stay in this process: nothing to isolate or copy
+            let mut args = FuncArgs::from(args);
+            // A tail call to the function the process is running, from its only reference
+            // to its generator: reuse the generator and its frame, as reference-counted reuse does.
+            if self.reuse
+                && let Some(f) = func.downcast_ref::<PyFunction>()
+                && let Some(g) = body.r#gen.as_ref()
+                && g.as_object().strong_count() == 1
+            {
+                match f.reuse_generator_frame(g, args, vm)? {
+                    Ok(()) => {
+                        body.resume = None;
+                        self.stats.becomes.fetch_add(1, Relaxed);
+                        self.stats.reused.fetch_add(1, Relaxed);
+                        return Ok(());
+                    }
+                    Err(a) => args = a,
+                }
+            }
+            let g = func
+                .call(args, vm)?
+                .downcast::<PyGenerator>()
+                .map_err(|_| vm.new_type_error("become needs a generator function"))?;
+            let old = body.r#gen.replace(g);
+            body.resume = None;
+            self.stats.becomes.fetch_add(1, Relaxed);
+            drop(old); // the old frames go away (a `finally` in them runs, as on close())
             Ok(())
         }
 

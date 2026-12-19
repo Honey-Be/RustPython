@@ -87,3 +87,12 @@ pub fn coro_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| flag("RUSTPYTHON_CORO_REUSE").unwrap_or(false))
 }
+
+/// Experimental (fip-beam B6-5): how the interpreter recognizes an `await become(func, *args)`
+/// object, whose type lives in `_greenproc`: the function and the arguments, or `None` for any
+/// other object. Set by `_greenproc` the first time it makes one.
+pub type BecomeParts =
+    fn(&crate::PyObject) -> Option<(crate::PyObjectRef, Vec<crate::PyObjectRef>)>;
+
+/// See [`BecomeParts`].
+pub static BECOME_PARTS: std::sync::OnceLock<BecomeParts> = std::sync::OnceLock::new();
