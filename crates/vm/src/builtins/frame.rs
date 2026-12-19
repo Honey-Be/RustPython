@@ -618,6 +618,14 @@ impl Py<FrameObject> {
 
     #[pygetset]
     pub fn f_back(&self, #[allow(unused)] vm: &VirtualMachine) -> Option<PyRef<FrameObject>> {
+        // fip-beam A6-4: a level of a frozen `await` chain keeps its `previous` link while
+        // suspended; like any suspended generator frame it has no caller.
+        if crate::scaling::await_zipper()
+            && let Some(owner) = self.iframe().generator.to_owned()
+            && crate::coroutine::as_builtin_coro(&owner).is_some_and(|coro| !coro.running())
+        {
+            return None;
+        }
         let mut prev = self.previous_iframe();
 
         // For materialized frames (previous == 0), find the source iframe on

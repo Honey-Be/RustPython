@@ -88,6 +88,26 @@ pub fn coro_reuse() -> bool {
     *ON.get_or_init(|| flag("RUSTPYTHON_CORO_REUSE").unwrap_or(false))
 }
 
+/// Suspended `await` chains are kept as zippers (fip-beam A6-4): when the innermost coroutine
+/// of a chain yields, the levels that only pass the value on stay claimed and linked to each
+/// other, and the next `send` into the outermost coroutine enters the innermost one directly,
+/// in time independent of the chain's depth. Any other use of a level (its own `send`,
+/// `throw`, `close`, `cr_await`, a claim from another thread) first turns the chain back into
+/// ordinary suspended coroutines. Its own switch, `RUSTPYTHON_AWAIT_ZIPPER=1`, off by default.
+/// Not available where threads keep a frame list of their own (non-unix threading builds).
+#[must_use]
+pub fn await_zipper() -> bool {
+    #[cfg(all(not(unix), feature = "threading"))]
+    {
+        false
+    }
+    #[cfg(not(all(not(unix), feature = "threading")))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| flag("RUSTPYTHON_AWAIT_ZIPPER").unwrap_or(false))
+    }
+}
+
 /// Experimental (fip-beam B6-5): how the interpreter recognizes an `await become(func, *args)`
 /// object, whose type lives in `_greenproc`: the function and the arguments, or `None` for any
 /// other object. Set by `_greenproc` the first time it makes one.

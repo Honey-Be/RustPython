@@ -1168,6 +1168,12 @@ enum FrameKind {
     /// A generator or coroutine frame the trampoline itself resumed for a
     /// `GenResume`.
     Gen(crate::coroutine::FlatResume),
+    /// fip-beam A6-4: a level of a zipped `await` chain that has only passed values on since
+    /// the chain was entered. It is claimed, its frame is linked to the level above it through
+    /// `previous` and counted in the recursion depth, but it has no handled-exception slot and
+    /// its owner and `lasti` are those of a suspended frame. It becomes a `Gen` frame (see
+    /// `FlatResume::zip_leave_to_run`) before it runs an instruction.
+    GenLazy(crate::coroutine::FlatResume),
 }
 
 impl FrameKind {
@@ -1176,7 +1182,7 @@ impl FrameKind {
     const fn flatten(&self) -> crate::frame::Flatten {
         match self {
             Self::Entry(_) | Self::Callee(_) => crate::frame::Flatten::CallAndGenResume,
-            Self::GenEntry | Self::Gen(_) => crate::frame::Flatten::GenResume,
+            Self::GenEntry | Self::Gen(_) | Self::GenLazy(_) => crate::frame::Flatten::GenResume,
         }
     }
 }
@@ -1211,7 +1217,7 @@ impl TrampolineIFrame {
 }
 
 /// Caller frame suspended by a TailCall in the trampoline.
-struct SuspendedFrame {
+pub(crate) struct SuspendedFrame {
     iframe: TrampolineIFrame,
     kind: FrameKind,
     /// Function that owns the callee's raw pointers (code, globals, builtins,
@@ -1230,10 +1236,97 @@ struct SuspendedFrame {
 // and popped only on the thread that created it. The pointers it holds address
 // that thread's data stack or objects it keeps alive, and the shared stack is
 // empty whenever no trampoline is running on the thread — so a VM handed to
-// another thread carries no frame pointers with it.
+// another thread carries no frame pointers with it. The one exception is a
+// frozen `AwaitZip`, whose records hold only `GenLazy` levels: pointers to
+// generator frames (and their callers' generator frames) that the records'
+// own references keep alive, and that no thread runs while the chain is frozen.
 unsafe impl Send for SuspendedFrame {}
 // SAFETY: as above; no two threads ever reach the same record.
 unsafe impl Sync for SuspendedFrame {}
+
+/// fip-beam A6-4: a suspended `await` chain kept as a zipper.
+///
+/// When the innermost coroutine of a chain the trampoline walked yields, the levels between it
+/// and the outermost one (the one `Coro::send` resumed) only re-yield its value. Instead of
+/// unlinking and releasing them one by one, and walking down and claiming and linking them
+/// again on the next `send`, the trampoline leaves them as they stand — claimed, linked to each
+/// other, parked — and moves their records here, in order, after a placeholder for the
+/// outermost level. The next `send` into the outermost coroutine puts the records back as the
+/// trampoline's stack, adds their number to the recursion depth, and enters the innermost
+/// coroutine directly: no work per level. A level that then gets something other than a value
+/// to pass on becomes an ordinary frame of the walk again.
+///
+/// While frozen the levels still hold their claims, so `Coro::running` asks the chain, and
+/// whatever needs one of them as a coroutine of its own — a `send`, `throw` or `close` of its
+/// own, `cr_await`, a resume from another thread — first unzips the whole chain
+/// ([`await_zip_unzip`]) into ordinary suspended coroutines.
+pub(crate) struct AwaitZip {
+    state: core::sync::atomic::AtomicU8,
+    records: crate::common::lock::PyMutex<Vec<SuspendedFrame>>,
+}
+
+impl core::fmt::Debug for AwaitZip {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AwaitZip")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+const ZIP_FROZEN: u8 = 0;
+const ZIP_RUNNING: u8 = 1;
+const ZIP_UNZIPPING: u8 = 2;
+const ZIP_GONE: u8 = 3;
+
+impl AwaitZip {
+    /// Whether the chain is being run (its levels are claimed because they are running).
+    pub(crate) fn is_running(&self) -> bool {
+        self.state.load(core::sync::atomic::Ordering::Acquire) == ZIP_RUNNING
+    }
+}
+
+/// Turn a frozen chain back into ordinary suspended coroutines, releasing every level's claim.
+/// Returns `false` if the chain was not frozen (running, gone, or being unzipped by another
+/// thread).
+pub(crate) fn await_zip_unzip(zip: &AwaitZip) -> bool {
+    use core::sync::atomic::Ordering;
+    if zip
+        .state
+        .compare_exchange(
+            ZIP_FROZEN,
+            ZIP_UNZIPPING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let records = core::mem::take(&mut *zip.records.lock());
+    for record in records.into_iter().skip(1) {
+        if let FrameKind::GenLazy(state) = record.kind {
+            {
+                #[allow(unused_imports)]
+                use rustpython_common::atomic::Radium;
+                state.frame().iframe().previous.store(0, Ordering::Relaxed);
+            }
+            state.zip_release();
+        }
+    }
+    zip.state.store(ZIP_GONE, Ordering::Release);
+    true
+}
+
+/// Report the references a frozen chain holds to its levels.
+pub(crate) fn await_zip_traverse(zip: &AwaitZip, tracer_fn: &mut crate::object::TraverseFn<'_>) {
+    if let Some(records) = zip.records.try_lock() {
+        for record in records.iter().skip(1) {
+            if let FrameKind::GenLazy(state) = &record.kind {
+                tracer_fn(state.jen());
+            }
+        }
+    }
+}
 
 /// What a finished frame hands back to the frame that entered it.
 enum Outcome {
@@ -1256,6 +1349,15 @@ enum TrampolineStart {
         delegate: PyObjectRef,
         value: PyObjectRef,
         cont: crate::frame::GenCont,
+    },
+    /// fip-beam A6-4: the entry frame is the outermost level of a zipped chain. The shared
+    /// stack has been swapped for the chain's records (index 0 is the entry frame's slot,
+    /// `1..lazy_end` its `GenLazy` levels); resume `leaf`, the innermost coroutine, directly.
+    Zipped {
+        leaf: PyObjectRef,
+        value: PyObjectRef,
+        cont: crate::frame::GenCont,
+        lazy_end: usize,
     },
 }
 
@@ -2243,6 +2345,14 @@ impl VirtualMachine {
         value: PyObjectRef,
         cont: crate::frame::GenCont,
     ) -> PyResult<ExecutionResult> {
+        let value = if crate::scaling::await_zipper() {
+            match self.zip_resume(iframe, &delegate, value, cont) {
+                Ok(result) => return result,
+                Err(value) => value,
+            }
+        } else {
+            value
+        };
         self.run_trampoline(
             iframe,
             FrameKind::GenEntry,
@@ -2252,6 +2362,216 @@ impl VirtualMachine {
                 cont,
             },
         )
+    }
+
+    /// fip-beam A6-4: a value is about to be delivered to the top of the trampoline's stack.
+    /// If every level from there down to the entry frame only re-yields it (`yield from` /
+    /// `await` levels with no handled exception of their own) and the entry frame is a
+    /// coroutine's body resumed by `Coro::send`, freeze those levels as the entry coroutine's
+    /// zipper instead, re-yield for the entry frame, and give the value back to yield.
+    ///
+    /// Levels the walk linked since the chain was last entered are put into the state a frozen
+    /// level has (claimed, linked by `previous`, no exception slot, suspended owner and
+    /// `lasti`); `GenLazy` levels below `lazy_end` already are. `Err` gives the value back,
+    /// with whether the chain itself (not just the frame on top) stopped it.
+    fn zip_try_freeze(
+        &self,
+        base: usize,
+        lazy_end: usize,
+        zipped: bool,
+        value: PyObjectRef,
+    ) -> Result<PyObjectRef, (PyObjectRef, bool)> {
+        use core::sync::atomic::Ordering;
+        // SAFETY: per-thread VM; no reference into the Vec outlives this call, and nothing
+        // below runs Python code.
+        let stack = unsafe { &mut *self.trampoline_stack.get() };
+        let len = stack.len();
+        let top = &stack[len - 1];
+        if !(matches!(top.kind, FrameKind::Gen(_) | FrameKind::GenLazy(_)) && top.cont.is_some())
+            || !crate::frame::gen_collapse_allowed(self)
+        {
+            return Err((value, false));
+        }
+        let root_record = &stack[base];
+        if !matches!(root_record.kind, FrameKind::GenEntry) || !root_record.cont.is_some() {
+            return Err((value, true));
+        }
+        let root_ptr = root_record.iframe.ptr;
+        let resumed_at = root_record.cont.resumed_at;
+        // SAFETY: the entry frame is the one this invocation runs.
+        let root_iframe = unsafe { &*root_ptr };
+        let Some(root_jen) = root_iframe.generator.to_owned() else {
+            return Err((value, true));
+        };
+        let Some(root) = crate::coroutine::as_builtin_coro(&root_jen) else {
+            return Err((value, true));
+        };
+        // The levels linked since the chain was entered: each has pushed one
+        // handled-exception slot, in order, on top of the exception stack.
+        let start = lazy_end.max(base + 1);
+        let fresh = len - start;
+        {
+            let excs = self.exceptions.borrow();
+            if excs.stack.len() < fresh {
+                return Err((value, true));
+            }
+            let slots = &excs.stack[excs.stack.len() - fresh..];
+            for (record, slot) in stack[start..].iter().zip(slots).rev() {
+                if !matches!(record.kind, FrameKind::Gen(_))
+                    || !record.cont.is_some()
+                    || slot.is_some()
+                {
+                    return Err((value, true));
+                }
+            }
+        }
+        let zip = {
+            let mut zip_root = root.zip_root().lock();
+            match zip_root.as_ref() {
+                Some(zip) if zipped => zip.clone(),
+                _ => {
+                    debug_assert!(!zipped);
+                    if let Some(old) = zip_root.take() {
+                        await_zip_unzip(&old);
+                    }
+                    let zip = alloc::sync::Arc::new(AwaitZip {
+                        state: core::sync::atomic::AtomicU8::new(ZIP_RUNNING),
+                        records: crate::common::lock::PyMutex::new(Vec::new()),
+                    });
+                    *zip_root = Some(zip.clone());
+                    zip
+                }
+            }
+        };
+        for record in &mut stack[start..] {
+            let FrameKind::Gen(state) = core::mem::replace(&mut record.kind, FrameKind::GenEntry)
+            else {
+                unreachable!()
+            };
+            state
+                .frame()
+                .iframe()
+                .owner
+                .store(state.link().old_owner, Ordering::Release);
+            crate::frame::park_after_yield_from(record.iframe.as_mut(), record.cont.resumed_at);
+            state.zip_join(&zip);
+            record.kind = FrameKind::GenLazy(state);
+        }
+        {
+            let mut excs = self.exceptions.borrow_mut();
+            let keep = excs.stack.len() - fresh;
+            excs.stack.truncate(keep);
+        }
+        self.recursion_depth.update(|d| d - (len - base - 1));
+        let _ = crate::vm::thread::set_current_frame(root_ptr);
+        // SAFETY: as above.
+        crate::frame::park_after_yield_from(unsafe { &mut *root_ptr }, resumed_at);
+        if !zipped {
+            // The records, the entry frame's slot first, move to the zipper; `zip_resume`
+            // swaps them in whole next time.
+            let records = stack.split_off(base);
+            *zip.records.lock() = records;
+            zip.state.store(ZIP_FROZEN, Ordering::Release);
+        }
+        Ok(value)
+    }
+
+    /// fip-beam A6-4: a zipped level re-yields `value` for the last time in this chain: leave
+    /// it as an ordinary suspended coroutine, unlinked, and pass the value on.
+    fn zip_pass_through(&self, state: crate::coroutine::FlatResume, value: PyObjectRef) -> Outcome {
+        {
+            #[allow(unused_imports)]
+            use rustpython_common::atomic::Radium;
+            state
+                .frame()
+                .iframe()
+                .previous
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = crate::vm::thread::set_current_frame(state.link().old_chain);
+        self.recursion_depth.update(|d| d - 1);
+        state.zip_release();
+        Outcome::Value(value)
+    }
+
+    /// fip-beam A6-4: resume a coroutine whose `await` chain is frozen below it by entering
+    /// the innermost coroutine directly. `iframe` is the coroutine's own frame, parked at the
+    /// `await` of `delegate` (the chain's first level). `Err` gives the value back when there is
+    /// no usable zipper; the chain is unzipped then if it could not be used.
+    fn zip_resume(
+        &self,
+        iframe: &mut crate::frame::InterpreterFrame,
+        delegate: &PyObject,
+        value: PyObjectRef,
+        cont: crate::frame::GenCont,
+    ) -> Result<PyResult<ExecutionResult>, PyObjectRef> {
+        use core::sync::atomic::Ordering;
+        let Some(root_jen) = iframe.generator.to_owned() else {
+            return Err(value);
+        };
+        let Some(root) = crate::coroutine::as_builtin_coro(&root_jen) else {
+            return Err(value);
+        };
+        let Some(zip) = root.zip_root().lock().clone() else {
+            return Err(value);
+        };
+        if zip
+            .state
+            .compare_exchange(ZIP_FROZEN, ZIP_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // Unzipped since (or being unzipped by another thread): drop it.
+            if zip.state.load(Ordering::Acquire) == ZIP_GONE {
+                *root.zip_root().lock() = None;
+            }
+            return Err(value);
+        }
+        let mut records = core::mem::take(&mut *zip.records.lock());
+        let levels = records.len().saturating_sub(1);
+        let usable = levels > 0
+            && matches!(&records[1].kind, FrameKind::GenLazy(state) if state.jen().is(delegate))
+            && crate::frame::gen_collapse_allowed(self)
+            && self.recursion_depth.get() + levels < self.recursion_limit.get();
+        let leaf = if usable {
+            let top = records.last_mut().expect("zipped chain with no levels");
+            crate::frame::yield_from_delegate(top.iframe.as_mut(), self)
+        } else {
+            None
+        };
+        let Some((leaf, _)) = leaf else {
+            // Let the ordinary walk handle it (and raise what it raises).
+            *zip.records.lock() = records;
+            zip.state.store(ZIP_FROZEN, Ordering::Release);
+            await_zip_unzip(&zip);
+            *root.zip_root().lock() = None;
+            return Err(value);
+        };
+        self.recursion_depth.update(|d| d + levels);
+        let _ = crate::vm::thread::set_current_frame(records[levels].iframe.ptr);
+        // SAFETY: per-thread VM; the outer records are put back below before anything else
+        // can see the stack.
+        let outer = core::mem::replace(unsafe { &mut *self.trampoline_stack.get() }, records);
+        let result = self.run_trampoline(
+            iframe,
+            FrameKind::GenEntry,
+            TrampolineStart::Zipped {
+                leaf,
+                value,
+                cont,
+                lazy_end: levels + 1,
+            },
+        );
+        // SAFETY: as above.
+        let inner = core::mem::replace(unsafe { &mut *self.trampoline_stack.get() }, outer);
+        if inner.is_empty() {
+            // The chain came apart (a level ran code of its own): every level has left it.
+            zip.state.store(ZIP_GONE, Ordering::Release);
+            *root.zip_root().lock() = None;
+        } else {
+            *zip.records.lock() = inner;
+            zip.state.store(ZIP_FROZEN, Ordering::Release);
+        }
+        Ok(result)
     }
 
     /// Run a frame under the trampoline the way its kind calls for: an
@@ -2379,7 +2699,20 @@ impl VirtualMachine {
         // shared trampoline stack, reused across invocations so that entering
         // the trampoline — which a generator body does on every resume —
         // costs no allocation. Every exit below has already popped them.
-        let base = self.trampoline_depth();
+        //
+        // A zipped start (fip-beam A6-4) runs on the chain's own records,
+        // swapped in for the shared stack by `zip_resume`, from index 0.
+        let (base, zipped, mut lazy_end) = match &start {
+            TrampolineStart::Zipped { lazy_end, .. } => (0, true, *lazy_end),
+            _ => {
+                let base = self.trampoline_depth();
+                (base, false, base + 1)
+            }
+        };
+        let zip_on = crate::scaling::await_zipper();
+        // A chain that failed to freeze at some depth fails at every depth below it, until
+        // frames are pushed above it again; so try only above the last failure.
+        let mut freeze_skip = 0usize;
 
         // Turn what a frame produced into the next `Action`, suspending the
         // frame if it wants to enter another and unlinking it if it is done.
@@ -2449,6 +2782,9 @@ impl VirtualMachine {
                         FrameKind::Gen(state) => {
                             Action::Deliver(self.trampoline_finish_gen(state, result))
                         }
+                        FrameKind::GenLazy(_) => {
+                            unreachable!("a zipped level ran without leaving its chain")
+                        }
                     },
                 }
             }};
@@ -2471,6 +2807,21 @@ impl VirtualMachine {
                     jen: delegate,
                     value,
                 }
+            }
+            TrampolineStart::Zipped {
+                leaf, value, cont, ..
+            } => {
+                // SAFETY: per-thread VM; no reference into the Vec outlives this
+                // statement. Slot 0 is the entry frame's placeholder.
+                unsafe {
+                    (&mut *self.trampoline_stack.get())[0] = SuspendedFrame {
+                        iframe,
+                        kind,
+                        callee_owner: None,
+                        cont,
+                    };
+                }
+                Action::ResumeGen { jen: leaf, value }
             }
         };
 
@@ -2502,7 +2853,25 @@ impl VirtualMachine {
                     GenEntered::Failed(outcome) => Action::Deliver(outcome),
                 },
 
-                Action::Deliver(outcome) => {
+                Action::Deliver(outcome) => 'deliver: {
+                    // fip-beam A6-4: a value climbing a chain of pure `yield from` levels up to
+                    // the entry frame freezes the chain instead.
+                    let outcome = match outcome {
+                        Outcome::Value(value)
+                            if zip_on && self.trampoline_depth() > freeze_skip.max(base + 1) =>
+                        {
+                            match self.zip_try_freeze(base, lazy_end, zipped, value) {
+                                Ok(value) => return Ok(ExecutionResult::Yield(value)),
+                                Err((value, structural)) => {
+                                    if structural {
+                                        freeze_skip = self.trampoline_depth();
+                                    }
+                                    Outcome::Value(value)
+                                }
+                            }
+                        }
+                        outcome => outcome,
+                    };
                     // Every frame the trampoline enters is entered from a
                     // frame it has already suspended, so an outcome always has
                     // a caller waiting for it.
@@ -2521,6 +2890,33 @@ impl VirtualMachine {
                     // than holding it across the caller's next stretch of
                     // bytecode.
                     drop(callee_owner);
+                    // A zipped level passes a value on as it stood; for anything else it
+                    // becomes an ordinary level of the walk first.
+                    let kind = match kind {
+                        FrameKind::GenLazy(state) => {
+                            lazy_end = lazy_end.min(self.trampoline_depth());
+                            match outcome {
+                                Outcome::Value(value)
+                                    if cont.is_some()
+                                        && crate::frame::gen_collapse_allowed(self) =>
+                                {
+                                    break 'deliver Action::Deliver(
+                                        self.zip_pass_through(state, value),
+                                    );
+                                }
+                                _ => {
+                                    state.zip_leave_to_run(self);
+                                    state.frame().iframe().owner.store(
+                                        crate::frame::FrameOwner::Thread as i8,
+                                        core::sync::atomic::Ordering::Release,
+                                    );
+                                    crate::frame::park_at_send(iframe.as_mut(), cont);
+                                    FrameKind::Gen(state)
+                                }
+                            }
+                        }
+                        kind => kind,
+                    };
                     match outcome {
                         // A frame parked mid `yield from` re-yields what its
                         // delegate produced, running no instruction of its own.

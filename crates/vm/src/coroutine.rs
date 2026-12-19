@@ -7,8 +7,9 @@ use crate::{
     function::OptionalArg,
     object::{PyAtomicRef, Traverse, TraverseFn},
     protocol::PyIterReturn,
-    vm::GenFrameLink,
+    vm::{AwaitZip, GenFrameLink},
 };
+use alloc::sync::Arc;
 use crossbeam_utils::atomic::AtomicCell;
 use rustpython_common::wtf8::wtf8_concat;
 
@@ -56,6 +57,12 @@ pub struct Coro {
     name: PyMutex<PyStrRef>,
     qualname: PyMutex<PyStrRef>,
     exception: PyAtomicRef<Option<PyBaseException>>, // exc_state
+    /// fip-beam A6-4: the frozen `await` chain below this coroutine, when it is the outermost
+    /// level of one (see [`crate::vm::AwaitZip`]).
+    zip_root: PyMutex<Option<Arc<AwaitZip>>>,
+    /// fip-beam A6-4: the chain this coroutine is a pass-through level of. While the chain is
+    /// frozen the level keeps its running claim, so `running()` asks the chain.
+    zip_member: PyMutex<Option<Arc<AwaitZip>>>,
 }
 
 unsafe impl Traverse for Coro {
@@ -68,6 +75,21 @@ unsafe impl Traverse for Coro {
         self.qualname.traverse(tracer_fn);
         if let Some(exc) = self.exception.deref() {
             exc.traverse(tracer_fn);
+        }
+        // The frozen chain holds a reference to each of its levels.
+        if let Some(zip_root) = self.zip_root.try_lock()
+            && let Some(zip) = zip_root.as_ref()
+        {
+            crate::vm::await_zip_traverse(zip, tracer_fn);
+        }
+    }
+}
+
+impl Drop for Coro {
+    fn drop(&mut self) {
+        // A chain left frozen below a coroutine that goes away would keep its levels claimed.
+        if let Some(zip) = self.zip_root.get_mut().take() {
+            crate::vm::await_zip_unzip(&zip);
         }
     }
 }
@@ -153,6 +175,49 @@ pub(crate) enum FlatEnter {
 }
 
 impl FlatResume {
+    /// The generator or coroutine this record resumed.
+    pub(crate) fn jen(&self) -> &PyObject {
+        &self.jen
+    }
+
+    /// Its frame.
+    pub(crate) fn frame(&self) -> &Py<FrameObject> {
+        // SAFETY: `jen` holds the frame alive.
+        unsafe { &*self.frame }
+    }
+
+    /// What linking the frame saved.
+    pub(crate) const fn link(&self) -> &GenFrameLink {
+        &self.link
+    }
+
+    fn coro(&self) -> &Coro {
+        as_builtin_coro(&self.jen).expect("flat resume of a non-generator")
+    }
+
+    /// fip-beam A6-4: join a frozen chain as a pass-through level. The claim stays held.
+    pub(crate) fn zip_join(&self, zip: &Arc<AwaitZip>) {
+        *self.coro().zip_member.lock() = Some(zip.clone());
+    }
+
+    /// fip-beam A6-4: leave the chain to run code of its own (the level stays claimed and
+    /// linked; its handled-exception slot, skipped while it only passed values on, is pushed).
+    pub(crate) fn zip_leave_to_run(&self, vm: &VirtualMachine) {
+        let coro = self.coro();
+        *coro.zip_member.lock() = None;
+        // SAFETY: exclusive access guaranteed by the claim.
+        let exc = unsafe { coro.exception.swap(None) };
+        vm.push_exception(exc);
+    }
+
+    /// fip-beam A6-4: leave the chain as an ordinary suspended coroutine and release the claim.
+    /// The frame is already where a finished resume leaves it.
+    pub(crate) fn zip_release(self) {
+        let coro = self.coro();
+        *coro.zip_member.lock() = None;
+        coro.access.store(FrameAccess::Idle);
+    }
+
     /// The frame to run. Valid until `flat_resume_exit` consumes this record.
     pub(crate) fn iframe_ptr(&self) -> *mut InterpreterFrame {
         // SAFETY: `jen` holds the frame alive, and the claim taken in
@@ -259,6 +324,8 @@ impl Coro {
             access: AtomicCell::new(FrameAccess::Idle),
             started: AtomicCell::new(false),
             exception: PyAtomicRef::from(None),
+            zip_root: PyMutex::new(None),
+            zip_member: PyMutex::new(None),
             name: PyMutex::new(name),
             qualname: PyMutex::new(qualname),
         }
@@ -341,7 +408,11 @@ impl Coro {
                 .compare_exchange(FrameAccess::Idle, FrameAccess::Executing)
             {
                 Ok(_) => return true,
-                Err(FrameAccess::Executing) => return false,
+                Err(FrameAccess::Executing) => {
+                    if !self.unzip_if_frozen_member() {
+                        return false;
+                    }
+                }
                 Err(FrameAccess::Inspecting) => std::thread::yield_now(),
                 Err(FrameAccess::Idle) => continue,
             }
@@ -355,7 +426,11 @@ impl Coro {
                 .compare_exchange(FrameAccess::Idle, FrameAccess::Inspecting)
             {
                 Ok(_) => break InspectionGuard(self),
-                Err(FrameAccess::Executing) => return None,
+                Err(FrameAccess::Executing) => {
+                    if !self.unzip_if_frozen_member() {
+                        return None;
+                    }
+                }
                 Err(FrameAccess::Inspecting) => std::thread::yield_now(),
                 Err(FrameAccess::Idle) => continue,
             }
@@ -636,7 +711,36 @@ impl Coro {
     }
 
     pub fn running(&self) -> bool {
-        self.access.load() == FrameAccess::Executing
+        self.access.load() == FrameAccess::Executing && !self.zip_frozen_member()
+    }
+
+    /// fip-beam A6-4: whether this coroutine holds its claim only as a level of a frozen chain.
+    fn zip_frozen_member(&self) -> bool {
+        self.zip_member
+            .lock()
+            .as_ref()
+            .is_some_and(|zip| !zip.is_running())
+    }
+
+    /// fip-beam A6-4: if this coroutine is a level of a frozen chain, turn the chain back into
+    /// ordinary suspended coroutines and say so, so that the caller tries its claim again.
+    fn unzip_if_frozen_member(&self) -> bool {
+        let Some(zip) = self.zip_member.lock().clone() else {
+            return false;
+        };
+        if zip.is_running() {
+            return false;
+        }
+        if !crate::vm::await_zip_unzip(&zip) {
+            // Another thread is unzipping it.
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    /// fip-beam A6-4: the frozen chain below this coroutine.
+    pub(crate) fn zip_root(&self) -> &PyMutex<Option<Arc<AwaitZip>>> {
+        &self.zip_root
     }
 
     pub fn closed(&self) -> bool {
