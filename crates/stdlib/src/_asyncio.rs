@@ -630,7 +630,11 @@ pub(crate) mod _asyncio {
                         Some(ctx) if !vm.is_none(ctx) => ctx.clone(),
                         _ => PyContext::copy_current(vm).into(),
                     };
-                    if queue.push_call(callback.clone(), Some(owner.to_owned()), Some(ctx)) {
+                    // A task's wakeup is a task step and may run on any worker; any other
+                    // callback (gather's, a user's) runs on the loop's thread, one at a time.
+                    let shared = callback.downcast_ref::<TaskWakeupMethWrapper>().is_some();
+                    if queue.push_call(callback.clone(), Some(owner.to_owned()), Some(ctx), shared)
+                    {
                         return Ok(());
                     }
                 }
@@ -3162,23 +3166,30 @@ pub(crate) mod _asyncio {
         }
 
         /// Put a direct entry at the end, as `loop.call_soon(callback, *args, context=...)`
-        /// would, unless the queue takes none now.
+        /// would, unless the queue takes none now. With several workers only a `shared` entry
+        /// (a task step) may run on a helper; the others run on the loop's thread.
         fn push_call(
             &self,
             callback: PyObjectRef,
             arg: Option<PyObjectRef>,
             context: Option<PyObjectRef>,
+            shared: bool,
         ) -> bool {
             if !self.direct.load(Ordering::Acquire) {
                 return false;
             }
-            lock_items(&self.items).push_back(ReadyItem::Call {
+            let item = ReadyItem::Call {
                 callback,
                 arg,
                 context,
-            });
-            if self.multi() {
+            };
+            if !self.multi() {
+                lock_items(&self.items).push_back(item);
+            } else if shared {
+                lock_items(&self.items).push_back(item);
                 self.cond.notify_one();
+            } else {
+                lock_items(&self.main_items).push_back(item);
             }
             true
         }
@@ -3317,7 +3328,12 @@ pub(crate) mod _asyncio {
         /// Whether nothing is queued and no helper is running an entry.
         #[pymethod]
         fn _idle(zelf: &Py<Self>) -> bool {
-            zelf.in_flight.load(Ordering::Acquire) == 0 && zelf.len() == 0
+            // Helpers take an entry and count it in flight under this lock, and uncount it
+            // under it too, so both are read at one instant.
+            let items = lock_items(&zelf.items);
+            items.is_empty()
+                && zelf.in_flight.load(Ordering::Acquire) == 0
+                && lock_items(&zelf.main_items).is_empty()
         }
 
         /// A helper thread's loop: run shared entries while the loop runs, until `_shutdown()`.
@@ -3441,7 +3457,7 @@ pub(crate) mod _asyncio {
     ) -> PyResult<()> {
         let step_wrapper: PyObjectRef = TaskStepMethWrapper::new(task).into_ref(&vm.ctx).into();
         if let Some(queue) = direct_ready_queue(loop_obj, vm)
-            && queue.push_call(step_wrapper.clone(), None, None)
+            && queue.push_call(step_wrapper.clone(), None, None, true)
         {
             return Ok(());
         }
