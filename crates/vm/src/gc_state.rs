@@ -832,7 +832,7 @@ impl GcState {
                             && tuple
                                 .as_slice()
                                 .iter()
-                                .all(|item| !item.gc_may_have_edges())
+                                .all(|item| !crate::scaling::may_close_cycle(item))
                     }) {
                         if let Some(tuple) = obj.try_to_owned() {
                             atomic_tuples.push(tuple);

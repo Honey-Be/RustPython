@@ -7,7 +7,7 @@ use crate::object::{PyTypedRefTarget, Traverse, TraverseFn};
 use crate::{
     AsObject, Context, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
     atomic_func,
-    class::{PyClassDef, PyClassImpl},
+    class::{PyClassDef, PyClassImpl, StaticType},
     convert::{ToPyObject, TransmuteFromObject},
     function::{Either, FuncArgs, OptionalArg, PyArithmeticValue, PyComparisonValue, PySsize},
     iter::PyExactSizeIterator,
@@ -133,6 +133,21 @@ impl PyPayload for PyTuple {
     const MAX_FREELIST: usize = 2000;
     const HAS_FREELIST: bool = true;
     const REVERSE_DEALLOC: bool = true;
+
+    /// With `RUSTPYTHON_ACYCLIC=1`, an exact tuple of atomic or acyclic immutable items is
+    /// never tracked (see `scaling::acyclic`). Tuple items cannot be replaced once the tuple
+    /// is published; the marshal and C API placeholder paths track the tuple themselves
+    /// (`ensure_tracked_for_mutation`) before they fill it in.
+    #[inline]
+    fn needs_gc(&self, class: &Py<PyType>) -> bool {
+        // during bootstrap the tuple type may not exist yet: track, as before
+        if !crate::scaling::acyclic() || !Self::static_cell().get().is_some_and(|t| class.is(t)) {
+            return true;
+        }
+        self.elements
+            .iter()
+            .any(|item| crate::scaling::may_close_cycle(item))
+    }
 
     #[inline]
     fn class(ctx: &Context) -> &'static Py<PyType> {

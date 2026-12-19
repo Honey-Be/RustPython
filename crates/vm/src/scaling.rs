@@ -43,3 +43,35 @@ pub fn enabled(name: &str) -> bool {
         .or_else(|| flag("RUSTPYTHON_SCALING"))
         .unwrap_or(cfg!(feature = "scaling-default"))
 }
+
+/// Values that cannot be part of a reference cycle are never tracked by the cycle collector:
+/// an exact tuple whose items are all atomic or are themselves exact tuples or frozensets
+/// that are not tracked (immutable values built bottom-up, as fip code builds them). Such a
+/// tuple is untracked from birth (`builtins::tuple`), and a collection stops tracking the tuples that
+/// became acyclic because their items were untracked meanwhile (`gc_state`).
+///
+/// Its own switch, `RUSTPYTHON_ACYCLIC=1`, off by default and not part of `RUSTPYTHON_SCALING`.
+/// Read once.
+#[must_use]
+pub fn acyclic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| flag("RUSTPYTHON_ACYCLIC").unwrap_or(false))
+}
+
+/// Whether `item` can be part of a reference cycle that runs through an immutable container
+/// holding it, under the [`acyclic`] rule (or the older atomic-only rule when it is off).
+#[must_use]
+pub fn may_close_cycle(item: &crate::PyObject) -> bool {
+    use crate::{AsObject, class::StaticType};
+    if !item.gc_may_have_edges() {
+        return false;
+    }
+    if !acyclic() || item.is_gc_tracked() {
+        return true;
+    }
+    // exact, untracked, immutable: acyclic for its whole lifetime
+    let cls = item.class();
+    let exact = |t: Option<&crate::builtins::PyTypeRef>| t.is_some_and(|t| cls.is(t));
+    !(exact(crate::builtins::PyTuple::static_cell().get())
+        || exact(crate::builtins::PyFrozenSet::static_cell().get()))
+}
