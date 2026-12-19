@@ -4115,7 +4115,7 @@ fn optimize_code_unit(
     optimize_cfg(metadata, blocks, metadata.firstlineno)?;
     blocks.remove_unused_consts(&mut metadata.consts)?;
     add_checks_for_loads_of_uninitialized_variables(blocks, nlocals, nparams)?;
-    clear_locals_at_last_use(metadata, blocks, nlocals);
+    clear_locals_at_last_use(metadata, blocks, nlocals)?;
     // Superinstructions are inserted in _PyCfg_OptimizeCodeUnit, before
     // later jump normalization / block reordering can create adjacencies
     // that never exist at this stage in flowgraph.c.
@@ -6917,11 +6917,26 @@ fn add_checks_for_loads_of_uninitialized_variables(
 /// Code that can look at its own frame's locals (`locals()`, `vars()`, `eval`, `exec`, `dir()`,
 /// zero-argument `super()`, frame access) is left alone. Dead locals no longer show in tracebacks
 /// and debuggers, as with an optimizing compiler.
-fn clear_locals_at_last_use(metadata: &CodeUnitMetadata, blocks: &mut Blocks, nlocals: usize) {
+///
+/// With `RUSTPYTHON_LAST_USE_AWAIT=1` (fip-beam B6-2), every suspension point (`YIELD_VALUE`, which
+/// `yield`, `yield from` and `await` all reach) also clears each local that is dead after it,
+/// with `LOAD_FAST_AND_CLEAR x; POP_TOP` (both accept an unbound local). A suspended generator or
+/// coroutine then holds only what it will read again: a local whose last read was on another
+/// branch, or that is never read after it was stored, or a parameter that is never read.
+fn clear_locals_at_last_use(
+    metadata: &CodeUnitMetadata,
+    blocks: &mut Blocks,
+    nlocals: usize,
+) -> crate::InternalResult<()> {
     #[cfg(feature = "std")]
-    let enabled = std::env::var_os("RUSTPYTHON_LAST_USE").is_some_and(|v| v == "1");
+    let enabled_load = std::env::var_os("RUSTPYTHON_LAST_USE").is_some_and(|v| v == "1");
     #[cfg(not(feature = "std"))]
-    let enabled = false;
+    let enabled_load = false;
+    #[cfg(feature = "std")]
+    let enabled_yield = std::env::var_os("RUSTPYTHON_LAST_USE_AWAIT").is_some_and(|v| v == "1");
+    #[cfg(not(feature = "std"))]
+    let enabled_yield = false;
+    let enabled = enabled_load || enabled_yield;
     const INTROSPECTION: [&str; 10] = [
         "locals",
         "vars",
@@ -6935,7 +6950,7 @@ fn clear_locals_at_last_use(metadata: &CodeUnitMetadata, blocks: &mut Blocks, nl
         "f_locals",
     ];
     if !enabled || nlocals == 0 || INTROSPECTION.iter().any(|n| metadata.names.contains(*n)) {
-        return;
+        return Ok(());
     }
 
     #[derive(Clone, Copy)]
@@ -7061,26 +7076,63 @@ fn clear_locals_at_last_use(metadata: &CodeUnitMetadata, blocks: &mut Blocks, nl
             break;
         }
     }
+    // Locals that share their slot with a cell (a parameter that a closure captures) are read
+    // through the cell, which the analysis above does not see: never clear those.
+    let clearable: Vec<usize> = (0..nlocals)
+        .filter(|&x| {
+            metadata
+                .varnames
+                .get_index(x)
+                .is_some_and(|name| !metadata.cellvars.contains(name))
+        })
+        .collect();
     for &b in &order {
         let mut live = live_out(blocks, &live_in, b);
+        // (position, local) pairs to clear before a suspension point, last position first
+        let mut clears: Vec<(usize, usize)> = Vec::new();
         for i in (0..blocks[b].instruction_used).rev() {
             let info = blocks[b].instructions[i];
             let h = info
                 .except_handler
                 .map(|e| live_in[e.handler_block.idx()].clone());
-            if let AnyInstruction::Real(Instruction::LoadFast { .. }) = info.instr {
+            let mut after = live.clone();
+            if let Some(h) = &h {
+                union(&mut after, h);
+            }
+            if enabled_load && let AnyInstruction::Real(Instruction::LoadFast { .. }) = info.instr {
                 let x = u32::from(info.arg) as usize;
-                let mut after = live.clone();
-                if let Some(h) = &h {
-                    union(&mut after, h);
-                }
                 if !has(&after, x) {
                     blocks[b].instructions[i].instr = Opcode::LoadFastAndClear.into();
                 }
             }
+            if enabled_yield
+                && let AnyInstruction::Real(Instruction::YieldValue { .. }) = info.instr
+            {
+                for &x in clearable.iter().rev() {
+                    if !has(&after, x) {
+                        clears.push((i, x));
+                    }
+                }
+            }
             step(&mut live, &info, h.as_deref());
         }
+        // `clears` runs from the last position to the first, so inserting keeps earlier
+        // positions valid; each pair goes in front of the ones already inserted there.
+        for (i, x) in clears {
+            let template = blocks[b].instructions[i];
+            let mut clear = template;
+            clear.instr = Opcode::LoadFastAndClear.into();
+            clear.arg = OpArg::new(x as u32);
+            clear.target = None;
+            let mut pop = template;
+            pop.instr = Instruction::PopTop.into();
+            pop.arg = OpArg::new(0);
+            pop.target = None;
+            blocks[b].basicblock_insert_instruction(i, pop)?;
+            blocks[b].basicblock_insert_instruction(i, clear)?;
+        }
     }
+    Ok(())
 }
 
 /// Follow chain of empty blocks to find first non-empty block.
