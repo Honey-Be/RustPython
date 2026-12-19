@@ -3217,12 +3217,13 @@ dependencies = [
 
 [[package]]
 name = "pymath"
-version = "0.2.0"
-source = "git+https://github.com/RustPython/pymath.git?rev=6992bbfc853707545d0fb4b91931a2f36df89abe#6992bbfc853707545d0fb4b91931a2f36df89abe"
+version = "0.3.0"
+source = "git+https://github.com/RustPython/pymath.git?rev=2e5a45b9c0f75ec3da840c0c6de52c5ad64b5175#2e5a45b9c0f75ec3da840c0c6de52c5ad64b5175"
 dependencies = [
  "libc",
  "libm",
  "malachite-bigint",
+ "num-bigint",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -3571,7 +3572,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2"
 version = "0.0.24"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "phf 0.14.0",
  "ruff_unicode_names2_generator",
@@ -3580,7 +3581,7 @@ dependencies = [
 [[package]]
 name = "ruff_unicode_names2_generator"
 version = "0.0.24"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "phf_codegen 0.14.0",
  "rand 0.10.4",
@@ -3757,6 +3758,7 @@ dependencies = [
  "pyo3",
  "rustls",
  "rustls-graviola",
+ "rustpython-bigint",
  "rustpython-capi",
  "rustpython-compiler",
  "rustpython-fipbeam",
@@ -3769,15 +3771,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustpython-bigint"
+version = "0.6.1"
+dependencies = [
+ "malachite-base",
+ "malachite-bigint",
+ "malachite-q",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "pymath",
+]
+
+[[package]]
 name = "rustpython-capi"
 version = "0.6.1"
 dependencies = [
  "bitflags 2.13.2",
  "itertools 0.15.0",
  "libc",
- "malachite-bigint",
  "num-complex",
  "pyo3",
+ "rustpython-bigint",
  "rustpython-pylib",
  "rustpython-stdlib",
  "rustpython-vm",
@@ -3792,12 +3807,12 @@ dependencies = [
  "indexmap",
  "itertools 0.15.0",
  "log",
- "malachite-bigint",
  "memchr",
  "num-complex",
  "num-integer",
  "num-traits",
  "rapidhash",
+ "rustpython-bigint",
  "rustpython-compiler-core",
  "rustpython-literal",
  "rustpython-ruff_python_ast",
@@ -3823,15 +3838,13 @@ dependencies = [
  "libc",
  "libz-rs-sys",
  "lock_api",
- "malachite-base",
- "malachite-bigint",
- "malachite-q",
  "md-5",
  "memchr",
  "num-complex",
  "num-traits",
  "parking_lot",
  "radium",
+ "rustpython-bigint",
  "rustpython-literal",
  "rustpython-unicode",
  "rustpython-wtf8",
@@ -3868,9 +3881,9 @@ dependencies = [
  "bitflagset",
  "itertools 0.15.0",
  "lz4_flex",
- "malachite-bigint",
  "num-complex",
  "num-traits",
+ "rustpython-bigint",
  "rustpython-ruff_source_file",
  "rustpython-wtf8",
 ]
@@ -3974,11 +3987,9 @@ dependencies = [
  "hexf-parse",
  "is-macro",
  "lexical-parse-float",
- "malachite-base",
- "malachite-bigint",
- "malachite-q",
  "num-traits",
  "rand 0.10.4",
+ "rustpython-bigint",
  "rustpython-unicode",
  "rustpython-wtf8",
 ]
@@ -3996,7 +4007,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_ast"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "aho-corasick",
  "arrayvec",
@@ -4017,7 +4028,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_parser"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -4041,7 +4052,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_python_trivia"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "bstr",
  "itertools 0.15.0",
@@ -4056,7 +4067,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_source_file"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "memchr",
  "rustpython-ruff_text_size",
@@ -4065,7 +4076,7 @@ dependencies = [
 [[package]]
 name = "rustpython-ruff_text_size"
 version = "0.17.7"
-source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
+source = "git+https://github.com/RustPython/ruff.git?rev=9b0a8c64be56884f80416a8b5eccc0ab8c3afecf#9b0a8c64be56884f80416a8b5eccc0ab8c3afecf"
 dependencies = [
  "get-size2",
 ]
@@ -4100,7 +4111,6 @@ dependencies = [
  "itertools 0.15.0",
  "libc",
  "libsqlite3-sys",
- "malachite-bigint",
  "memchr",
  "mt19937",
  "num-complex",
@@ -4117,6 +4127,7 @@ dependencies = [
  "rapidhash",
  "rustls",
  "rustls-pemfile",
+ "rustpython-bigint",
  "rustpython-common",
  "rustpython-derive",
  "rustpython-fipbeam",
@@ -4178,7 +4189,6 @@ dependencies = [
  "jiff 1.1.1",
  "libc",
  "log",
- "malachite-bigint",
  "memchr",
  "num-complex",
  "num-integer",
@@ -4191,6 +4201,7 @@ dependencies = [
  "psm",
  "rapidhash",
  "result-like",
+ "rustpython-bigint",
  "rustpython-codegen",
  "rustpython-common",
  "rustpython-compiler",
@@ -4205,6 +4216,7 @@ dependencies = [
  "rustpython-ruff_text_size",
  "rustpython-sre_engine",
  "rustpython-unicode",
+ "rustpython-wasi-host",
  "scopeguard",
  "serde_core",
  "static_assertions",
@@ -4222,6 +4234,7 @@ name = "rustpython-wasi-host"
 version = "0.6.1"
 dependencies = [
  "cap-std",
+ "libc",
 ]
 
 [[package]]
@@ -4245,6 +4258,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-rustcrypto",
+ "rustpython-bigint",
  "rustpython-common",
  "rustpython-host_env",
  "rustpython-pylib",
