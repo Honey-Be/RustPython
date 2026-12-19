@@ -3466,18 +3466,20 @@ impl VirtualMachine {
         self.tracing_depth.get() != 0
     }
 
-    pub(crate) fn update_use_tracing(&self) {
+    pub fn update_use_tracing(&self) {
         let trace = !self.is_none(&self.trace_func.borrow());
         let profile = !self.is_none(&self.profile_func.borrow());
-        self.use_tracing.set(trace || profile);
+        self.use_tracing
+            .set(trace || profile || crate::fipprof::thread_active());
     }
 
     // _PyEval_CallTracing: suspend callback recursion suppression for an
     // explicit call, then restore the surrounding callback's tracing state.
     pub(crate) fn with_tracing_enabled(&self, f: impl FnOnce() -> PyResult) -> PyResult {
         let depth = self.tracing_depth.replace(0);
-        let enabled =
-            !self.is_none(&self.trace_func.borrow()) || !self.is_none(&self.profile_func.borrow());
+        let enabled = !self.is_none(&self.trace_func.borrow())
+            || !self.is_none(&self.profile_func.borrow())
+            || crate::fipprof::thread_active();
         let previous_enabled = self.use_tracing.replace(enabled);
         let result = f();
         self.tracing_depth.set(depth);

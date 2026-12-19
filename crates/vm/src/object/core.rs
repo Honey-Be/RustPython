@@ -2373,6 +2373,7 @@ impl PyObject {
     /// _Py_Dealloc: dispatch to type's dealloc
     #[inline(never)]
     unsafe fn drop_slow(ptr: NonNull<Self>) {
+        crate::fipprof::on_free();
         let dealloc = unsafe { ptr.as_ref().0.vtable.dealloc };
         unsafe { dealloc(ptr.as_ptr()) }
     }
@@ -3183,6 +3184,7 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
         // - heap type (all heap type instances are GC-tracked, like Py_TPFLAGS_HAVE_GC)
         // unless the payload opts out via NEW_REF_UNTRACKED (e.g. call frames,
         // which are tracked lazily only on escape).
+        crate::fipprof::on_alloc();
         if track {
             // Tracks under the interpreter running now and, when allowed,
             // collects if this allocation pushed gen0 past its threshold.
@@ -3208,6 +3210,7 @@ impl<T: PyPayload + crate::object::MaybeTraverse + core::fmt::Debug> PyRef<T> {
                 .has_feature(crate::types::PyTypeFlags::HAS_DICT)
         );
         let track = !T::NEW_REF_UNTRACKED && T::HAS_TRAVERSE && payload.needs_gc(class);
+        crate::fipprof::on_alloc();
         let ptr = if let Some(cached) = unsafe { T::freelist_pop(&payload) } {
             let inner = cached.cast::<Py<T>>().as_ptr();
             unsafe {

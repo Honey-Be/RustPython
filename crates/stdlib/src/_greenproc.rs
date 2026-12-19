@@ -1480,6 +1480,77 @@ mod _greenproc {
         Ok(d)
     }
 
+    /// fip_profile_start(all=True): record, for every Python function called on this thread (or
+    /// only the watched ones if all is False), how many objects each call allocated and freed,
+    /// callees included. Turns the tracing hooks on.
+    #[pyfunction]
+    fn fip_profile_start(all: crate::vm::function::OptionalArg<bool>, vm: &VirtualMachine) {
+        crate::vm::fipprof::start(all.unwrap_or(true));
+        vm.update_use_tracing();
+    }
+
+    /// fip_watch(func): record calls of func while not profiling everything (the @fip decorator).
+    #[pyfunction]
+    fn fip_watch(func: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let code = func
+            .get_attr("__code__", vm)?
+            .downcast::<crate::vm::builtins::PyCode>()
+            .map_err(|_| vm.new_type_error("fip_watch needs a Python function"))?;
+        crate::vm::fipprof::watch(&code);
+        vm.update_use_tracing();
+        Ok(())
+    }
+
+    /// fip_profile_stop() -> list of (qualname, filename, firstlineno, calls, allocs, frees,
+    /// alloc_free_calls, neutral_calls, result_only_calls, min_net, max_net); stops profiling
+    /// this thread. Neutral: frees >= allocations; result only: at most one object kept.
+    #[pyfunction]
+    fn fip_profile_stop(vm: &VirtualMachine) -> crate::vm::builtins::PyListRef {
+        let rows = crate::vm::fipprof::stop();
+        vm.update_use_tracing();
+        fip_rows(rows, vm)
+    }
+
+    /// fip_profile_snapshot() -> the same rows as fip_profile_stop, without stopping.
+    #[pyfunction]
+    fn fip_profile_snapshot(vm: &VirtualMachine) -> crate::vm::builtins::PyListRef {
+        fip_rows(crate::vm::fipprof::snapshot(), vm)
+    }
+
+    /// fip_counters() -> (allocations, frees) counted on this thread while profiling.
+    #[pyfunction]
+    fn fip_counters() -> (u64, u64) {
+        crate::vm::fipprof::counters()
+    }
+
+    fn fip_rows(
+        rows: Vec<crate::vm::fipprof::Entry>,
+        vm: &VirtualMachine,
+    ) -> crate::vm::builtins::PyListRef {
+        let out: Vec<PyObjectRef> = rows
+            .into_iter()
+            .map(|e| {
+                let c = &e.code.code;
+                let line = c.first_line_number.map_or(0, |l| l.get());
+                let fields: Vec<PyObjectRef> = vec![
+                    vm.ctx.new_str(c.qualname.as_str()).into(),
+                    vm.ctx.new_str(c.source_path.as_str()).into(),
+                    vm.ctx.new_int(line).into(),
+                    vm.ctx.new_int(e.calls).into(),
+                    vm.ctx.new_int(e.allocs).into(),
+                    vm.ctx.new_int(e.frees).into(),
+                    vm.ctx.new_int(e.alloc_free_calls).into(),
+                    vm.ctx.new_int(e.neutral_calls).into(),
+                    vm.ctx.new_int(e.result_only_calls).into(),
+                    vm.ctx.new_int(e.min_net).into(),
+                    vm.ctx.new_int(e.max_net).into(),
+                ];
+                vm.ctx.new_tuple(fields).into()
+            })
+            .collect();
+        vm.ctx.new_list(out)
+    }
+
     /// run(main, *args, workers=4, mailbox=64, budget=2000, send_mode="auto", heaps=True, batch=True,
     ///     heap_after=4, heap_policy="bound", unbind=<not RUSTPYTHON_LAST_USE>, reuse=True, steal_hot=0,
     ///     place="balance", spread=1, steal_min=30, steal_per="message") -> (result, stats)

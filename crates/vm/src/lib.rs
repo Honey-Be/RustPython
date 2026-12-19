@@ -67,6 +67,7 @@ pub mod eval;
 
 mod exception_group;
 pub mod exceptions;
+pub mod fipprof;
 pub mod format;
 pub mod frame;
 pub mod frozen_resources;

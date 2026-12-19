@@ -365,6 +365,11 @@ impl VirtualMachine {
         arg: Option<PyObjectRef>,
     ) -> PyResult<Option<PyObjectRef>> {
         if self.use_tracing.get() && !self.tracing_is_suppressed() {
+            if matches!(event, TraceEvent::Call | TraceEvent::Return)
+                && crate::fipprof::thread_active()
+            {
+                crate::fipprof::event(event == TraceEvent::Call);
+            }
             let old = self.what_event.replace(Some(what));
             let result = self._trace_event_inner(event, arg);
             self.what_event.set(old);

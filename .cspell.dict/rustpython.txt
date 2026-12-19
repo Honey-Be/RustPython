@@ -3,6 +3,7 @@ cfgs
 csascii
 csisolatin
 fipbeam
+fipprof
 genshi
 libmimalloc
 mimalloc
