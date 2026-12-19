@@ -13,9 +13,10 @@ pub(crate) mod _asyncio {
         vm::{
             AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
             builtins::{
-                PyBaseException, PyBaseExceptionRef, PyDict, PyGenericAlias, PyList, PyListRef,
-                PyModule, PySet, PyTraceback, PyTuple, PyType, PyTypeRef, alloc_default,
+                PyBaseException, PyBaseExceptionRef, PyCoroutine, PyDict, PyGenericAlias, PyList,
+                PyListRef, PyModule, PySet, PyTraceback, PyTuple, PyType, PyTypeRef, alloc_default,
             },
+            convert::ToPyResult,
             extend_module,
             function::{FuncArgs, KwArgs, OptionalArg, PySetterValue},
             protocol::PyIterReturn,
@@ -920,6 +921,26 @@ pub(crate) mod _asyncio {
         }
     }
 
+    /// The native state of an exact `_asyncio.Future` or `_asyncio.Task` (not a subclass, which
+    /// may override what its methods report).
+    fn exact_native_future<'a>(obj: &'a PyObject, vm: &VirtualMachine) -> Option<&'a PyFuture> {
+        if let Some(task) = obj.downcast_ref_if_exact::<PyTask>(vm) {
+            Some(&task.base)
+        } else {
+            obj.downcast_ref_if_exact::<PyFuture>(vm).map(|fut| &**fut)
+        }
+    }
+
+    /// `result()` of an exact native Future or Task, called directly.
+    fn exact_native_result(obj: &PyObject, vm: &VirtualMachine) -> Option<PyResult> {
+        if let Some(task) = obj.downcast_ref_if_exact::<PyTask>(vm) {
+            Some(PyTask::result(task, vm))
+        } else {
+            obj.downcast_ref_if_exact::<PyFuture>(vm)
+                .map(|fut| PyFuture::result(fut, vm))
+        }
+    }
+
     fn get_future_repr_info(future: &PyObject, vm: &VirtualMachine) -> PyResult<Wtf8Buf> {
         // Try to use asyncio.base_futures._future_repr_info
         // Import from sys.modules if available, otherwise try regular import
@@ -1021,8 +1042,50 @@ pub(crate) mod _asyncio {
             alloc_default::<Self>(cls, nitems, vm)
         }
 
+        /// fip-beam B6-6 (`RUSTPYTHON_ASYNCIO_FIP`): one step of `await` on an exact native
+        /// Future or Task, read from its state, with the result handed over as a
+        /// `PyIterReturn` instead of a `StopIteration` object. A finished future that nothing
+        /// but this iterator refers to gives its result up (moved, not copied): no one can
+        /// ask for it again. `None` for a future of any other kind.
+        fn step_native(zelf: &Py<Self>, vm: &VirtualMachine) -> Option<PyResult<PyIterReturn>> {
+            {
+                let guard = zelf.future.read();
+                let Some(future) = guard.as_ref() else {
+                    return Some(Ok(PyIterReturn::StopIteration(None)));
+                };
+                let fut = exact_native_future(future, vm)?;
+                if fut.fut_state.load() == FutureState::Pending {
+                    if fut.fut_blocking.load(Ordering::Relaxed) {
+                        return Some(Err(vm.new_runtime_error("await wasn't used with future")));
+                    }
+                    fut.fut_blocking.store(true, Ordering::Relaxed);
+                    return Some(Ok(PyIterReturn::Return(future.clone())));
+                }
+            }
+            let future = zelf.future.write().take()?;
+            let fut = exact_native_future(&future, vm)?;
+            if fut.fut_state.load() == FutureState::Finished && fut.fut_exception.read().is_none() {
+                fut.fut_log_tb.store(false, Ordering::Relaxed);
+                let result = if future.strong_count() == 1 {
+                    fut.fut_result.write().take()
+                } else {
+                    fut.fut_result.read().clone()
+                };
+                return Some(Ok(PyIterReturn::StopIteration(Some(
+                    result.unwrap_or_else(|| vm.ctx.none()),
+                ))));
+            }
+            // An exception or a cancellation: raise it the way `result()` does.
+            Some(exact_native_result(&future, vm)?.map(|v| PyIterReturn::StopIteration(Some(v))))
+        }
+
         #[pymethod]
         fn send(zelf: &Py<Self>, _value: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            if rustpython_vm::scaling::asyncio_fip()
+                && let Some(step) = Self::step_native(zelf, vm)
+            {
+                return step.to_pyresult(vm);
+            }
             let future = zelf.future.read().clone();
             let future = match future {
                 Some(f) => f,
@@ -1174,6 +1237,11 @@ pub(crate) mod _asyncio {
     impl SelfIter for PyFutureIter {}
     impl IterNext for PyFutureIter {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
+            if rustpython_vm::scaling::asyncio_fip()
+                && let Some(step) = Self::step_native(zelf, vm)
+            {
+                return step;
+            }
             PyIterReturn::from_pyresult(Self::send(zelf, vm.ctx.none(), vm), vm)
         }
     }
@@ -2108,6 +2176,32 @@ pub(crate) mod _asyncio {
             exc
         };
 
+        // fip-beam B6-6: a builtin coroutine in a native context is resumed directly.
+        if rustpython_vm::scaling::asyncio_fip()
+            && let Some(step) =
+                task_step_run_native(&coro, context.as_ref(), exc_to_throw.as_ref(), vm)
+        {
+            let _ = _leave_task(
+                LoopTaskArgs {
+                    r#loop: loop_obj,
+                    task: task.to_owned(),
+                },
+                vm,
+            );
+            match step {
+                Ok(PyIterReturn::Return(result)) => {
+                    task_step_handle_result(&task_ref, &result, vm)?;
+                }
+                Ok(PyIterReturn::StopIteration(value)) => {
+                    task_step_handle_return(&task_ref, value, vm)?;
+                }
+                Err(e) => {
+                    task_step_handle_exception(&task_ref, e, vm)?;
+                }
+            }
+            return Ok(vm.ctx.none());
+        }
+
         // Run coroutine step within task's context
         let result = if let Some(ctx) = context {
             // Use context.run(callable, *args) to run within the task's context
@@ -2274,6 +2368,58 @@ pub(crate) mod _asyncio {
         Ok(())
     }
 
+    /// fip-beam B6-6: resume `coro` inside `context` the way `context.run(coro.send, None)` (or
+    /// `coro.throw`) does, when both are the builtin kinds; `None` otherwise.
+    fn task_step_run_native(
+        coro: &PyObject,
+        context: Option<&PyObjectRef>,
+        exc: Option<&PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> Option<PyResult<PyIterReturn>> {
+        let builtin = coro.downcast_ref_if_exact::<PyCoroutine>(vm)?;
+        let ctx = context?.downcast_ref::<PyContext>()?;
+        if let Err(e) = PyContext::enter(ctx, vm) {
+            return Some(Err(e));
+        }
+        let step = match exc {
+            None => builtin.as_coro().send(coro, vm.ctx.none(), vm),
+            Some(exc) => {
+                builtin
+                    .as_coro()
+                    .throw(coro, exc.clone(), vm.ctx.none(), vm.ctx.none(), vm)
+            }
+        };
+        if let Err(e) = PyContext::exit(ctx, vm) {
+            return Some(Err(e));
+        }
+        Some(step)
+    }
+
+    /// fip-beam B6-6: the task's coroutine returned `value` (what a `StopIteration` reaching
+    /// `task_step_handle_exception` does, without the exception object).
+    fn task_step_handle_return(
+        task: &Py<PyTask>,
+        value: Option<PyObjectRef>,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        if task.task_must_cancel.load(Ordering::Relaxed) {
+            task.task_must_cancel.store(false, Ordering::Relaxed);
+            let cancelled_exc = task.base.make_cancelled_error_impl(vm);
+            task.base.fut_state.store(FutureState::Cancelled);
+            *task.base.fut_cancelled_exc.write() = Some(cancelled_exc.into());
+        } else {
+            task.base.fut_state.store(FutureState::Finished);
+            *task.base.fut_result.write() = Some(value.unwrap_or_else(|| vm.ctx.none()));
+        }
+        PyTask::schedule_callbacks(task, vm)?;
+        _unregister_task(
+            TaskArg {
+                task: task.to_owned().into(),
+            },
+            vm,
+        )
+    }
+
     fn task_step_handle_exception(
         task: &Py<PyTask>,
         exc: PyBaseExceptionRef,
@@ -2336,7 +2482,14 @@ pub(crate) mod _asyncio {
 
         // Call result() on the awaited future to get either result or exception
         // If result() raises an exception (like CancelledError), pass it to task_step
-        let exc = match vm.call_method(fut, "result", ()) {
+        let result = if rustpython_vm::scaling::asyncio_fip()
+            && let Some(native) = exact_native_result(fut, vm)
+        {
+            native
+        } else {
+            vm.call_method(fut, "result", ())
+        };
+        let exc = match result {
             Ok(_) => None,
             Err(e) => Some(e.into()),
         };

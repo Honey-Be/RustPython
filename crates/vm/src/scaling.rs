@@ -108,6 +108,18 @@ pub fn await_zipper() -> bool {
     }
 }
 
+/// The native `_asyncio` Future and Task take their direct paths (fip-beam B6-6): a task step
+/// enters the task's context and resumes a builtin coroutine without looking up and calling
+/// `Context.run` and `coro.send`, `await` on a native future reads its state without calling
+/// `done()` and `result()`, a finished `await` hands its result over without a
+/// `StopIteration` object, and a result is moved out of a future nothing else refers to.
+/// Its own switch, `RUSTPYTHON_ASYNCIO_FIP=1`, off by default. Read once.
+#[must_use]
+pub fn asyncio_fip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| flag("RUSTPYTHON_ASYNCIO_FIP").unwrap_or(false))
+}
+
 /// Experimental (fip-beam B6-5): how the interpreter recognizes an `await become(func, *args)`
 /// object, whose type lives in `_greenproc`: the function and the arguments, or `None` for any
 /// other object. Set by `_greenproc` the first time it makes one.
