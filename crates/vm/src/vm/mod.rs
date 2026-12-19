@@ -150,6 +150,10 @@ pub struct VirtualMachine {
     /// `SuspendedFrame`. Uses UnsafeCell because the VM is per-thread and this
     /// field is only accessed on the owning thread.
     pending_tailcall_owner: core::cell::UnsafeCell<Option<crate::PyStackRef>>,
+    /// Experimental (fip-beam B6-1, `RUSTPYTHON_CORO_REUSE`): frames of generators and
+    /// coroutines that ran to their end with no other reference, cleared, kept for the next
+    /// generator or coroutine of the same function.
+    pub(crate) frame_cache: core::cell::RefCell<Vec<crate::frame::FrameObjectRef>>,
     /// Side channel for GenResume, the counterpart of `pending_tailcall_*`:
     /// the bytecode loop parks the generator to resume, the value to send it
     /// and what to do with its outcome here before returning
@@ -1440,6 +1444,7 @@ impl VirtualMachine {
             callable_cache: CallableCache::default(),
             pending_tailcall_frame: Cell::new(None),
             pending_tailcall_owner: core::cell::UnsafeCell::new(None),
+            frame_cache: core::cell::RefCell::new(Vec::new()),
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
             async_exception: async_exception::PendingAsyncException::default(),
@@ -2057,6 +2062,36 @@ impl VirtualMachine {
     pub(crate) fn set_pending_tailcall(&self, iframe: &mut crate::frame::InterpreterFrame) {
         self.pending_tailcall_frame
             .set(Some(PendingFrame(core::ptr::NonNull::from(iframe))));
+    }
+
+    /// Experimental (fip-beam B6-1): keep a finished generator or coroutine frame for reuse.
+    /// At most 32 frames per thread; the oldest goes when the cache is full.
+    pub(crate) fn keep_finished_frame(&self, frame: crate::frame::FrameObjectRef) {
+        let Ok(mut cache) = self.frame_cache.try_borrow_mut() else {
+            return;
+        };
+        if cache.len() >= 32 {
+            let old = cache.remove(0);
+            drop(cache);
+            drop(old);
+            if let Ok(mut cache) = self.frame_cache.try_borrow_mut() {
+                cache.push(frame);
+            }
+            return;
+        }
+        cache.push(frame);
+    }
+
+    /// Experimental (fip-beam B6-1): take a kept frame of `func` (most recent first).
+    pub(crate) fn take_finished_frame(
+        &self,
+        func: &PyObject,
+    ) -> Option<crate::frame::FrameObjectRef> {
+        let mut cache = self.frame_cache.try_borrow_mut().ok()?;
+        let i = cache
+            .iter()
+            .rposition(|f| core::ptr::eq(f.iframe().func_obj, func))?;
+        Some(cache.swap_remove(i))
     }
 
     /// Store the function that owns the fields borrowed by the pending callee.

@@ -1732,6 +1732,7 @@ impl InterpreterThreadRoots {
             callable_cache: self.callable_cache,
             pending_tailcall_frame: Cell::new(None),
             pending_tailcall_owner: core::cell::UnsafeCell::new(None),
+            frame_cache: core::cell::RefCell::new(Vec::new()),
             pending_gen_resume: core::cell::UnsafeCell::new(None),
             trampoline_stack: core::cell::UnsafeCell::new(Vec::new()),
             async_exception: super::async_exception::PendingAsyncException::default(),

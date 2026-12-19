@@ -75,3 +75,15 @@ pub fn may_close_cycle(item: &crate::PyObject) -> bool {
     !(exact(crate::builtins::PyTuple::static_cell().get())
         || exact(crate::builtins::PyFrozenSet::static_cell().get()))
 }
+
+/// Finished generator and coroutine frames are kept per thread and reused by the next
+/// generator or coroutine of the same function (fip-beam B6-1): when a frame runs to its end
+/// and nothing else refers to it, its cell is the one the next coroutine of that code needs.
+///
+/// Its own switch, `RUSTPYTHON_CORO_REUSE=1`, off by default and not part of
+/// `RUSTPYTHON_SCALING`. Read once.
+#[must_use]
+pub fn coro_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| flag("RUSTPYTHON_CORO_REUSE").unwrap_or(false))
+}

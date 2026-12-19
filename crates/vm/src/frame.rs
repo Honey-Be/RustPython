@@ -2039,6 +2039,22 @@ impl FrameObject {
         unsafe { self.iframe_ref().localsplus.is_datastack_backed() }
     }
 
+    /// Experimental (fip-beam B6-1): whether this finished, cleared frame can be reinitialized
+    /// for another call of the same function: a generator or coroutine (not an async
+    /// generator) of a function with its own locals and no cells, never introspected.
+    pub(crate) fn reusable_when_finished(&self) -> bool {
+        let iframe = self.iframe();
+        let code = iframe.code();
+        let flags = code.flags;
+        flags.intersects(bytecode::CodeFlags::GENERATOR | bytecode::CodeFlags::COROUTINE)
+            && !flags.contains(bytecode::CodeFlags::ASYNC_GENERATOR)
+            && flags.contains(bytecode::CodeFlags::NEWLOCALS)
+            && code.cellvars.is_empty()
+            && code.freevars.is_empty()
+            && !iframe.func_obj.is_null()
+            && iframe.cold_opt().is_none()
+    }
+
     /// Clear evaluation stack and state-owned cell/free references.
     /// For full local/cell cleanup, call `clear_locals_and_stack()`.
     pub(crate) fn clear_stack_and_cells(&self) {

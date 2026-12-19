@@ -615,6 +615,20 @@ impl Py<PyFunction> {
 
         let needs_heap_frame = is_gen || is_coro || is_async_gen || vm.use_tracing.get();
 
+        if (is_gen || is_coro)
+            && !is_async_gen
+            && crate::scaling::coro_reuse()
+            && !vm.use_tracing.get()
+            && let Some(frame) = vm.take_finished_frame(self.as_object())
+        {
+            // fip-beam B6-1: the cleared frame of a finished generator or coroutine of this
+            // function becomes the frame of the new one.
+            self.rewind_finished_frame(&frame);
+            self.fill_locals_from_args(&frame, func_args, vm)?;
+            vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
+            return Ok(self.make_generator_or_coro_with(frame, true, vm));
+        }
+
         if needs_heap_frame {
             // Heap-allocate FrameObject for generators/coroutines (lifetime
             // exceeds call stack) or when tracing is active (trace callbacks
@@ -746,8 +760,30 @@ impl Py<PyFunction> {
         Ok(Ok(()))
     }
 
+    /// Experimental (fip-beam B6-1): put a kept frame of a finished generator or coroutine of
+    /// this function back to its first instruction. Its locals and stack were cleared when it
+    /// finished.
+    fn rewind_finished_frame(&self, frame: &FrameObjectRef) {
+        let iframe = frame.iframe();
+        iframe.lasti.store(0, Relaxed);
+        iframe
+            .prev_line
+            .set(self.code.first_line_number.map_or(0, |l| l.get() as u32));
+    }
+
     /// Create generator, coroutine, or async generator from a FrameObject.
     fn make_generator_or_coro(&self, frame: FrameObjectRef, vm: &VirtualMachine) -> PyObjectRef {
+        self.make_generator_or_coro_with(frame, false, vm)
+    }
+
+    /// `make_generator_or_coro`; `frame_tracked`: the frame is a reused one the collector
+    /// already tracks (fip-beam B6-1), so only the new generator object enters it.
+    fn make_generator_or_coro_with(
+        &self,
+        frame: FrameObjectRef,
+        frame_tracked: bool,
+        vm: &VirtualMachine,
+    ) -> PyObjectRef {
         let code = frame.iframe().code();
         let is_async_gen = code.flags.contains(bytecode::CodeFlags::ASYNC_GENERATOR);
         let is_gen = code.flags.contains(bytecode::CodeFlags::GENERATOR);
@@ -769,10 +805,14 @@ impl Py<PyFunction> {
         // generator types and frames both opt out of tracking at allocation --
         // and enter the GC together.
         unsafe {
-            crate::gc_state::track_new_pair(
-                core::ptr::NonNull::from(obj.as_object()),
-                core::ptr::NonNull::from(frame.as_object()),
-            );
+            if frame_tracked && frame.as_object().is_gc_tracked() {
+                crate::gc_state::track_new_object(core::ptr::NonNull::from(obj.as_object()));
+            } else {
+                crate::gc_state::track_new_pair(
+                    core::ptr::NonNull::from(obj.as_object()),
+                    core::ptr::NonNull::from(frame.as_object()),
+                );
+            }
         }
         frame.set_generator(&obj);
         obj
@@ -903,6 +943,26 @@ impl Py<PyFunction> {
         args: impl ExactSizeIterator<Item = PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
+        if crate::scaling::coro_reuse()
+            && !self
+                .code
+                .flags
+                .contains(bytecode::CodeFlags::ASYNC_GENERATOR)
+            && !vm.use_tracing.get()
+            && let Some(frame) = vm.take_finished_frame(self.as_object())
+        {
+            // fip-beam B6-1: see `invoke_with_locals`.
+            self.rewind_finished_frame(&frame);
+            {
+                // SAFETY: the kept frame is finished and not executing.
+                let fastlocals = unsafe { frame.fastlocals_mut() };
+                for (slot, arg) in fastlocals.iter_mut().zip(args) {
+                    *slot = Some(arg);
+                }
+            }
+            vm.with_generator_frame(frame.clone(), |f| f.prepare_generator(vm))?;
+            return Ok(self.make_generator_or_coro_with(frame, true, vm));
+        }
         let code: PyRef<PyCode> = (*self.code).to_owned();
 
         debug_assert_eq!(args.len(), code.arg_count as usize);

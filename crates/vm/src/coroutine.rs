@@ -267,12 +267,26 @@ impl Coro {
     /// `_PyFrame_ClearExceptCode`. Steal the frame slot first, then
     /// clear locals only if this was the last reference.
     fn clear_except_code(&self) {
+        self.clear_except_code_keep(false);
+    }
+
+    /// `clear_except_code`; with `keep` (the frame returned normally), a frame nothing else
+    /// refers to is kept for the next generator or coroutine of the same function
+    /// (fip-beam B6-1, `RUSTPYTHON_CORO_REUSE`).
+    fn clear_except_code_keep(&self, keep: bool) {
         let Some(frame) = (unsafe { self.frame.swap(None) }) else {
             return;
         };
         frame.clear_generator();
         if frame.as_object().strong_count() == 1 {
             frame.clear_locals_and_stack();
+            if keep
+                && crate::scaling::coro_reuse()
+                && frame.reusable_when_finished()
+                && crate::vm::thread::current_vm_is_set()
+            {
+                crate::vm::thread::with_current_vm(|vm| vm.keep_finished_frame(frame));
+            }
         } else {
             frame.iframe().owner.store(
                 FrameOwner::FrameObject as i8,
@@ -286,7 +300,11 @@ impl Coro {
     /// already finished.
     fn maybe_close(&self, res: &PyResult<ExecutionResult>, _claim: &RunningGuard<'_>) {
         match res {
-            Ok(ExecutionResult::Return(_)) | Err(_) => {
+            Ok(ExecutionResult::Return(_)) => {
+                self.closed.store(true);
+                self.clear_except_code_keep(true);
+            }
+            Err(_) => {
                 self.closed.store(true);
                 self.clear_except_code();
             }
