@@ -122,6 +122,11 @@ mod _contextvars {
             Ok(())
         }
 
+        /// `contextvars.copy_context()`.
+        pub(crate) fn copy_current(vm: &VirtualMachine) -> PyRef<Self> {
+            Self::copy(&Self::current(vm), vm).into_ref(&vm.ctx)
+        }
+
         fn current(vm: &VirtualMachine) -> PyRef<Self> {
             let mut ctxs = vm.context_stack.borrow_mut();
             if let Some(ctx) = ctxs.last() {

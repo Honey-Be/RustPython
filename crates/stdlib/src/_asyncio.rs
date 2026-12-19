@@ -12,6 +12,7 @@ pub(crate) mod _asyncio {
         common::lock::PyRwLock,
         vm::{
             AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
+            atomic_func,
             builtins::{
                 PyBaseException, PyBaseExceptionRef, PyCoroutine, PyDict, PyGenericAlias, PyList,
                 PyListRef, PyModule, PySet, PyTraceback, PyTuple, PyType, PyTypeRef, alloc_default,
@@ -20,8 +21,12 @@ pub(crate) mod _asyncio {
             extend_module,
             function::{FuncArgs, KwArgs, OptionalArg, PySetterValue},
             protocol::PyIterReturn,
+            protocol::PySequenceMethods,
             recursion::ReprGuard,
-            types::{Callable, Constructor, Destructor, Initializer, IterNext, Iterable, SelfIter},
+            types::{
+                AsSequence, Callable, Constructor, Destructor, Initializer, IterNext, Iterable,
+                SelfIter,
+            },
             warn,
         },
     };
@@ -619,6 +624,16 @@ pub(crate) mod _asyncio {
         ) -> PyResult<()> {
             let loop_obj = self.fut_loop.read().clone();
             if let Some(loop_obj) = loop_obj {
+                // fip-beam B6-7: straight into a native ready queue.
+                if let Some(queue) = direct_ready_queue(&loop_obj, vm) {
+                    let ctx = match &context {
+                        Some(ctx) if !vm.is_none(ctx) => ctx.clone(),
+                        _ => PyContext::copy_current(vm).into(),
+                    };
+                    if queue.push_call(callback.clone(), Some(owner.to_owned()), Some(ctx)) {
+                        return Ok(());
+                    }
+                }
                 // call_soon(callback, *args, context=context)
                 // callback receives the future as its argument
                 let future_arg: PyObjectRef = owner.to_owned();
@@ -1420,9 +1435,7 @@ pub(crate) mod _asyncio {
                     },
                     vm,
                 )?;
-                let task_obj: PyObjectRef = zelf.to_owned().into();
-                let step_wrapper = TaskStepMethWrapper::new(task_obj).into_ref(&vm.ctx);
-                vm.call_method(&loop_obj, "call_soon", (step_wrapper,))?;
+                schedule_task_step(&loop_obj, zelf.to_owned().into(), vm)?;
             }
 
             Ok(())
@@ -2347,9 +2360,7 @@ pub(crate) mod _asyncio {
         } else if vm.is_none(result) {
             let loop_obj = task.base.fut_loop.read().clone();
             if let Some(loop_obj) = loop_obj {
-                let task_obj: PyObjectRef = task.to_owned().into();
-                let step_wrapper = TaskStepMethWrapper::new(task_obj).into_ref(&vm.ctx);
-                vm.call_method(&loop_obj, "call_soon", (step_wrapper,))?;
+                schedule_task_step(&loop_obj, task.to_owned().into(), vm)?;
             }
         } else {
             let result_repr = result.repr(vm)?;
@@ -2961,6 +2972,480 @@ pub(crate) mod _asyncio {
         if let Some(future) = fut.downcast_ref::<PyFuture>() {
             return future.awaited_by_discard(&waiter, vm);
         }
+        Ok(())
+    }
+
+    // fip-beam B6-7: a native ready queue for an event loop.
+
+    /// One entry of a [`PyReadyQueue`]: a `Handle` (anything `call_soon` returned to Python
+    /// code, or a timer), or a call the native Future and Task scheduled, which no Python code
+    /// has seen and so needs no `Handle` until some code looks at the queue.
+    #[derive(Debug)]
+    enum ReadyItem {
+        Handle(PyObjectRef),
+        Call {
+            callback: PyObjectRef,
+            arg: Option<PyObjectRef>,
+            /// `None`: run in whatever context is current (a task step, which enters the
+            /// task's own context itself).
+            context: Option<PyObjectRef>,
+        },
+    }
+
+    type ReadyDeque = alloc::collections::VecDeque<ReadyItem>;
+
+    /// fip-beam B6-7: the `_ready` queue of an event loop, a drop-in for its `collections.deque`
+    /// (`append`, `popleft`, `len`, `clear`, iteration and indexing see `Handle`s, in the same
+    /// FIFO order). The native Future and Task put their callbacks in it directly instead of
+    /// calling `loop.call_soon`, and `run(n)` runs the first `n` entries the way `_run_once`
+    /// does (`Handle._run`), without a Python frame per entry.
+    ///
+    /// With more than one worker (opt-in), `Handle`s go to a queue only the loop's own thread
+    /// runs, and the direct entries (task steps and future callbacks) to a shared queue that
+    /// helper threads (`work()`) run too, in parallel and so in no fixed order.
+    #[pyattr]
+    #[pyclass(name = "_ReadyQueue", module = "_asyncio", traverse = "manual")]
+    #[derive(Debug, PyPayload)]
+    struct PyReadyQueue {
+        /// Every entry with one worker; the direct entries with several.
+        items: std::sync::Mutex<ReadyDeque>,
+        /// The `Handle`s with several workers.
+        main_items: std::sync::Mutex<ReadyDeque>,
+        /// Signalled when an entry is added, when helpers may start or must stop, and when the
+        /// last running helper entry is done.
+        cond: std::sync::Condvar,
+        /// The loop, `events.Handle`, and the function that reports an exception a direct call
+        /// raised (as `Handle._run` does): `report(handle, exc)`.
+        owner: PyObjectRef,
+        handle_type: PyObjectRef,
+        report: PyObjectRef,
+        /// Whether direct entries are taken (the loop is open and not in debug mode).
+        direct: AtomicBool,
+        workers: core::sync::atomic::AtomicUsize,
+        /// Whether helpers may run entries (the loop is running).
+        active: AtomicBool,
+        shutdown: AtomicBool,
+        /// Entries helpers are running now.
+        in_flight: core::sync::atomic::AtomicUsize,
+        /// A `SystemExit` or `KeyboardInterrupt` a helper's entry raised, for the loop's thread.
+        fatal: crate::common::lock::PyMutex<Option<PyBaseExceptionRef>>,
+    }
+
+    fn traverse_items(
+        items: &std::sync::Mutex<ReadyDeque>,
+        traverse_fn: &mut crate::vm::object::TraverseFn<'_>,
+    ) {
+        use crate::vm::object::Traverse;
+        if let Ok(items) = items.try_lock() {
+            for item in items.iter() {
+                match item {
+                    ReadyItem::Handle(h) => h.traverse(traverse_fn),
+                    ReadyItem::Call {
+                        callback,
+                        arg,
+                        context,
+                    } => {
+                        callback.traverse(traverse_fn);
+                        arg.traverse(traverse_fn);
+                        context.traverse(traverse_fn);
+                    }
+                }
+            }
+        }
+    }
+
+    // SAFETY: every object reference the queue owns is visited.
+    unsafe impl crate::vm::object::Traverse for PyReadyQueue {
+        fn traverse(&self, traverse_fn: &mut crate::vm::object::TraverseFn<'_>) {
+            self.owner.traverse(traverse_fn);
+            self.handle_type.traverse(traverse_fn);
+            self.report.traverse(traverse_fn);
+            traverse_items(&self.items, traverse_fn);
+            traverse_items(&self.main_items, traverse_fn);
+            if let Some(fatal) = self.fatal.try_lock() {
+                fatal.traverse(traverse_fn);
+            }
+        }
+    }
+
+    #[derive(FromArgs)]
+    struct ReadyQueueArgs {
+        #[pyarg(positional)]
+        owner: PyObjectRef,
+        #[pyarg(positional)]
+        handle_type: PyObjectRef,
+        #[pyarg(positional)]
+        report: PyObjectRef,
+    }
+
+    impl Constructor for PyReadyQueue {
+        type Args = ReadyQueueArgs;
+
+        fn py_new(_cls: &Py<PyType>, args: Self::Args, _vm: &VirtualMachine) -> PyResult<Self> {
+            Ok(Self {
+                items: std::sync::Mutex::new(ReadyDeque::new()),
+                main_items: std::sync::Mutex::new(ReadyDeque::new()),
+                cond: std::sync::Condvar::new(),
+                owner: args.owner,
+                handle_type: args.handle_type,
+                report: args.report,
+                direct: AtomicBool::new(true),
+                workers: core::sync::atomic::AtomicUsize::new(1),
+                active: AtomicBool::new(true),
+                shutdown: AtomicBool::new(false),
+                in_flight: core::sync::atomic::AtomicUsize::new(0),
+                fatal: crate::common::lock::PyMutex::new(None),
+            })
+        }
+    }
+
+    fn lock_items(items: &std::sync::Mutex<ReadyDeque>) -> std::sync::MutexGuard<'_, ReadyDeque> {
+        items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[pyclass(with(Constructor, AsSequence, Iterable))]
+    impl PyReadyQueue {
+        fn multi(&self) -> bool {
+            self.workers.load(Ordering::Relaxed) > 1
+        }
+
+        /// The queue `Handle`s go to.
+        fn handle_items(&self) -> &std::sync::Mutex<ReadyDeque> {
+            if self.multi() {
+                &self.main_items
+            } else {
+                &self.items
+            }
+        }
+
+        fn len(&self) -> usize {
+            lock_items(&self.items).len() + lock_items(&self.main_items).len()
+        }
+
+        /// A `Handle` for a direct entry, made the way `call_soon` would have made it.
+        fn handle_for(&self, item: ReadyItem, vm: &VirtualMachine) -> PyResult {
+            match item {
+                ReadyItem::Handle(h) => Ok(h),
+                ReadyItem::Call {
+                    callback,
+                    arg,
+                    context,
+                } => {
+                    let args = vm.ctx.new_tuple(arg.into_iter().collect());
+                    let context = context.unwrap_or_else(|| vm.ctx.none());
+                    self.handle_type
+                        .call((callback, args, self.owner.clone(), context), vm)
+                }
+            }
+        }
+
+        /// Turn every entry into a `Handle` in place, for code that looks at the queue, and
+        /// list them (the loop thread's queue first).
+        fn materialize(&self, vm: &VirtualMachine) -> PyResult<Vec<PyObjectRef>> {
+            let mut all = Vec::new();
+            for queue in [&self.main_items, &self.items] {
+                let pending: Vec<ReadyItem> = lock_items(queue).drain(..).collect();
+                let mut handles = Vec::with_capacity(pending.len());
+                for item in pending {
+                    handles.push(self.handle_for(item, vm)?);
+                }
+                let mut items = lock_items(queue);
+                // Entries appended meanwhile (by a Handle constructor) go after these.
+                for h in handles.iter().rev() {
+                    items.push_front(ReadyItem::Handle(h.clone()));
+                }
+                all.extend(handles);
+            }
+            Ok(all)
+        }
+
+        /// Put a direct entry at the end, as `loop.call_soon(callback, *args, context=...)`
+        /// would, unless the queue takes none now.
+        fn push_call(
+            &self,
+            callback: PyObjectRef,
+            arg: Option<PyObjectRef>,
+            context: Option<PyObjectRef>,
+        ) -> bool {
+            if !self.direct.load(Ordering::Acquire) {
+                return false;
+            }
+            lock_items(&self.items).push_back(ReadyItem::Call {
+                callback,
+                arg,
+                context,
+            });
+            if self.multi() {
+                self.cond.notify_one();
+            }
+            true
+        }
+
+        /// Run one entry the way `Handle._run` runs a handle: errors other than `SystemExit`
+        /// and `KeyboardInterrupt` go to the loop's exception handler.
+        fn run_item(&self, item: ReadyItem, vm: &VirtualMachine) -> PyResult<()> {
+            match item {
+                ReadyItem::Handle(handle) => {
+                    let cancelled = handle.get_attr(vm.ctx.intern_str("_cancelled"), vm)?;
+                    if !cancelled.try_to_bool(vm)? {
+                        vm.call_method(&handle, "_run", ())?;
+                    }
+                    Ok(())
+                }
+                ReadyItem::Call {
+                    callback,
+                    arg,
+                    context,
+                } => {
+                    let args: Vec<PyObjectRef> = arg.iter().cloned().collect();
+                    let result = match &context {
+                        Some(ctx) => match ctx.downcast_ref::<PyContext>() {
+                            Some(native) => {
+                                PyContext::enter(native, vm)?;
+                                let result = callback.call(args, vm);
+                                PyContext::exit(native, vm)?;
+                                result
+                            }
+                            None => {
+                                let mut run_args = vec![callback.clone()];
+                                run_args.extend(args);
+                                vm.call_method(ctx, "run", run_args)
+                            }
+                        },
+                        None => callback.call(args, vm),
+                    };
+                    match result {
+                        Ok(_) => Ok(()),
+                        Err(exc)
+                            if exc.fast_isinstance(vm.ctx.exceptions.system_exit)
+                                || exc.fast_isinstance(vm.ctx.exceptions.keyboard_interrupt) =>
+                        {
+                            Err(exc)
+                        }
+                        Err(exc) => {
+                            let handle = self.handle_for(
+                                ReadyItem::Call {
+                                    callback,
+                                    arg,
+                                    context,
+                                },
+                                vm,
+                            )?;
+                            self.report.call((handle, exc), vm)?;
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        }
+
+        #[pymethod]
+        fn append(zelf: &Py<Self>, handle: PyObjectRef) {
+            lock_items(zelf.handle_items()).push_back(ReadyItem::Handle(handle));
+        }
+
+        #[pymethod]
+        fn appendleft(zelf: &Py<Self>, handle: PyObjectRef) {
+            lock_items(zelf.handle_items()).push_front(ReadyItem::Handle(handle));
+        }
+
+        #[pymethod]
+        fn popleft(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult {
+            let item = lock_items(&zelf.main_items)
+                .pop_front()
+                .or_else(|| lock_items(&zelf.items).pop_front());
+            match item {
+                Some(item) => zelf.handle_for(item, vm),
+                None => Err(vm.new_index_error("pop from an empty deque")),
+            }
+        }
+
+        #[pymethod]
+        fn clear(zelf: &Py<Self>) {
+            let items = core::mem::take(&mut *lock_items(&zelf.items));
+            let main_items = core::mem::take(&mut *lock_items(&zelf.main_items));
+            drop((items, main_items));
+        }
+
+        #[pymethod]
+        fn _set_direct(zelf: &Py<Self>, on: bool) {
+            zelf.direct.store(on, Ordering::Release);
+        }
+
+        /// Opt in to `workers` threads (this one and `workers - 1` running `work()`). Helpers
+        /// run nothing until `_set_active(True)`.
+        #[pymethod]
+        fn _set_workers(zelf: &Py<Self>, workers: usize) {
+            zelf.workers.store(workers.max(1), Ordering::Relaxed);
+            zelf.active.store(workers <= 1, Ordering::Release);
+        }
+
+        /// Let helpers run entries (the loop started), or stop them and wait until the entries
+        /// they are running are done (the loop is stopping).
+        #[pymethod]
+        fn _set_active(zelf: &Py<Self>, on: bool, vm: &VirtualMachine) {
+            {
+                let _items = lock_items(&zelf.items);
+                zelf.active.store(on, Ordering::Release);
+            }
+            zelf.cond.notify_all();
+            if !on {
+                vm.allow_threads(|| {
+                    let mut items = lock_items(&zelf.items);
+                    while zelf.in_flight.load(Ordering::Acquire) > 0 {
+                        items = zelf
+                            .cond
+                            .wait(items)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                });
+            }
+        }
+
+        /// Make every `work()` return.
+        #[pymethod]
+        fn _shutdown(zelf: &Py<Self>) {
+            {
+                let _items = lock_items(&zelf.items);
+                zelf.shutdown.store(true, Ordering::Release);
+            }
+            zelf.cond.notify_all();
+        }
+
+        /// Whether nothing is queued and no helper is running an entry.
+        #[pymethod]
+        fn _idle(zelf: &Py<Self>) -> bool {
+            zelf.in_flight.load(Ordering::Acquire) == 0 && zelf.len() == 0
+        }
+
+        /// A helper thread's loop: run shared entries while the loop runs, until `_shutdown()`.
+        #[pymethod]
+        fn work(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<()> {
+            loop {
+                let item = vm.allow_threads(|| {
+                    let mut items = lock_items(&zelf.items);
+                    loop {
+                        if zelf.shutdown.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        if zelf.active.load(Ordering::Acquire)
+                            && let Some(item) = items.pop_front()
+                        {
+                            zelf.in_flight.fetch_add(1, Ordering::AcqRel);
+                            return Some(item);
+                        }
+                        items = zelf
+                            .cond
+                            .wait(items)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                });
+                let Some(item) = item else {
+                    return Ok(());
+                };
+                let result = zelf.run_item(item, vm);
+                if let Err(exc) = result {
+                    zelf.fatal.lock().get_or_insert(exc);
+                }
+                {
+                    let _items = lock_items(&zelf.items);
+                    zelf.in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
+                zelf.cond.notify_all();
+            }
+        }
+
+        /// Run the first `n` entries, as `_run_once` runs `Handle._run()` for each one that is
+        /// not cancelled. `SystemExit` and `KeyboardInterrupt` propagate, leaving the rest queued.
+        /// With several workers: the `Handle`s queued now, then as many shared entries as are
+        /// queued now (helpers take them too).
+        #[pymethod]
+        fn run(zelf: &Py<Self>, n: usize, vm: &VirtualMachine) -> PyResult<()> {
+            if !zelf.multi() {
+                for _ in 0..n {
+                    let item = lock_items(&zelf.items).pop_front();
+                    let Some(item) = item else {
+                        break;
+                    };
+                    zelf.run_item(item, vm)?;
+                }
+                return Ok(());
+            }
+            let n_main = lock_items(&zelf.main_items).len();
+            for _ in 0..n_main {
+                let item = lock_items(&zelf.main_items).pop_front();
+                let Some(item) = item else {
+                    break;
+                };
+                zelf.run_item(item, vm)?;
+            }
+            let n_shared = lock_items(&zelf.items).len();
+            for _ in 0..n_shared {
+                let item = lock_items(&zelf.items).pop_front();
+                let Some(item) = item else {
+                    break;
+                };
+                zelf.run_item(item, vm)?;
+            }
+            let fatal = zelf.fatal.lock().take();
+            fatal.map_or(Ok(()), Err)
+        }
+    }
+
+    impl AsSequence for PyReadyQueue {
+        fn as_sequence() -> &'static PySequenceMethods {
+            static AS_SEQUENCE: PySequenceMethods = PySequenceMethods {
+                length: atomic_func!(|seq, _vm| Ok(PyReadyQueue::sequence_downcast(seq).len())),
+                item: atomic_func!(|seq, i, vm| {
+                    let handles = PyReadyQueue::sequence_downcast(seq).materialize(vm)?;
+                    let len = handles.len() as isize;
+                    let i = if i < 0 { i + len } else { i };
+                    if i < 0 || i >= len {
+                        return Err(vm.new_index_error("deque index out of range"));
+                    }
+                    Ok(handles[i as usize].clone())
+                }),
+                ..PySequenceMethods::NOT_IMPLEMENTED
+            };
+            &AS_SEQUENCE
+        }
+    }
+
+    impl Iterable for PyReadyQueue {
+        fn iter(zelf: PyRef<Self>, vm: &VirtualMachine) -> PyResult {
+            let handles = zelf.materialize(vm)?;
+            Ok(vm.ctx.new_list(handles).as_object().get_iter(vm)?.into())
+        }
+    }
+
+    /// fip-beam B6-7: the native ready queue of `loop`, if it has one that takes direct
+    /// entries now.
+    fn direct_ready_queue(loop_obj: &PyObject, vm: &VirtualMachine) -> Option<PyRef<PyReadyQueue>> {
+        let dict = loop_obj.dict()?;
+        let ready = dict
+            .get_item_opt(vm.ctx.intern_str("_ready"), vm)
+            .ok()
+            .flatten()?;
+        let queue = ready.downcast::<PyReadyQueue>().ok()?;
+        queue.direct.load(Ordering::Acquire).then_some(queue)
+    }
+
+    /// Schedule a task step on `loop_obj`: directly on a native ready queue, or through
+    /// `loop.call_soon`.
+    fn schedule_task_step(
+        loop_obj: &PyObject,
+        task: PyObjectRef,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        let step_wrapper: PyObjectRef = TaskStepMethWrapper::new(task).into_ref(&vm.ctx).into();
+        if let Some(queue) = direct_ready_queue(loop_obj, vm)
+            && queue.push_call(step_wrapper.clone(), None, None)
+        {
+            return Ok(());
+        }
+        vm.call_method(loop_obj, "call_soon", (step_wrapper,))?;
         Ok(())
     }
 
